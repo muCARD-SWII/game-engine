@@ -1,0 +1,23 @@
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Settings:
+    auth_mode: str = "dev"          # dev | jwt
+    jwks_url: str = ""
+    jwt_issuer: str = ""
+    internal_api_key: str = ""      # vacío = sin protección (solo desarrollo)
+    persistence: str = "memory"     # memory | mongo
+    mongo_uri: str = "mongodb://localhost:27017"
+    mongo_db: str = "mucard_game"
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(auth_mode=os.getenv("AUTH_MODE", "dev"),
+                   jwks_url=os.getenv("JWKS_URL", ""),
+                   jwt_issuer=os.getenv("JWT_ISSUER", ""),
+                   internal_api_key=os.getenv("INTERNAL_API_KEY", ""),
+                   persistence=os.getenv("PERSISTENCE", "memory"),
+                   mongo_uri=os.getenv("MONGO_URI", "mongodb://localhost:27017"),
+                   mongo_db=os.getenv("MONGO_DB", "mucard_game"))

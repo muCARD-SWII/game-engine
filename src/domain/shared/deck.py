@@ -7,11 +7,12 @@ from .card import Card
 class Deck:
     """Mazo de robo + pila de descarte. Si el mazo se agota, recicla el descarte."""
 
-    def __init__(self, cards: list[Card], rng: Optional[random.Random] = None):
+    def __init__(self, cards: list[Card], rng: Optional[random.Random] = None, shuffle: bool = True):
         self._rng = rng or random.Random()
         self._draw_pile = list(cards)
         self._discard_pile: list[Card] = []
-        self._rng.shuffle(self._draw_pile)
+        if shuffle:
+            self._rng.shuffle(self._draw_pile)
 
     @property
     def remaining(self) -> int:
@@ -34,3 +35,13 @@ class Deck:
 
     def discard(self, card: Card) -> None:
         self._discard_pile.append(card)
+
+    def snapshot(self) -> dict:
+        return {"draw": [c.to_dict() for c in self._draw_pile],
+                "discard": [c.to_dict() for c in self._discard_pile]}
+
+    @classmethod
+    def from_snapshot(cls, data: dict, rng: random.Random) -> "Deck":
+        deck = cls([Card.from_dict(c) for c in data["draw"]], rng, shuffle=False)
+        deck._discard_pile = [Card.from_dict(c) for c in data["discard"]]
+        return deck

@@ -51,3 +51,7 @@ class Card:
         if self.value is not None:
             d["value"] = self.value
         return d
+    @classmethod
+    def from_dict(cls, d: dict) -> "Card":
+        return cls(d["cardId"], CardType(d["type"]),
+                   Color(d["color"]) if d.get("color") else None, d.get("value"))

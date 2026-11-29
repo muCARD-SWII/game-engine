@@ -45,3 +45,10 @@ class TurnOrder:
             self._i -= 1
         elif pos == self._i:
             self._i = self._i % len(self._ids) if self._dir == 1 else (self._i - 1) % len(self._ids)
+
+    def snapshot(self) -> dict:
+        return {"ids": list(self._ids), "direction": self._dir, "index": self._i}
+
+    @classmethod
+    def from_snapshot(cls, data: dict) -> "TurnOrder":
+        return cls(data["ids"], data["direction"], data["index"])

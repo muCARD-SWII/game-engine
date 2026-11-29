@@ -1,0 +1,8 @@
+Lo que se requiere para ejecutar, ya esta en el Readme pero por si algo
+solo instalan esas dependencias.
+
+fastapi
+uvicorn[standard]
+PyJWT[crypto]
+prometheus-client
+pymongo>=4.13

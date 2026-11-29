@@ -1,0 +1,57 @@
+from ...application.commands.create_game import CreateGame
+from ...application.commands.execute_game_command import ExecuteGameCommand
+from ...application.commands.notify_connection import NotifyConnection
+from ...application.commands.send_chat import SendChat
+from ...application.game_locks import GameLocks
+from ...application.ports.game_repository import GameRepository
+from ...application.ports.token_verifier import TokenVerifier
+from ...application.queries.get_player_view import GetPlayerView
+from ...domain.registry import build_default_registry
+from ..adapters.messaging.null_event_publisher import NullEventPublisher
+from ..adapters.persistence.in_memory_game_repository import InMemoryGameRepository
+from ..adapters.persistence.mongo_game_repository import MongoGameRepository
+from ..adapters.security.dev_token_verifier import DevTokenVerifier
+from ..adapters.websocket.connection_manager import ConnectionManager
+from .settings import Settings
+
+
+class Container:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._mongo = None
+        self.registry = build_default_registry()
+        self.repository = self._build_repository(settings)
+        self.publisher = NullEventPublisher()           # -> Kafka después
+        self.connections = ConnectionManager()
+        self.token_verifier = self._build_verifier(settings)
+        locks = GameLocks()
+
+        self.create_game = CreateGame(self.repository, self.registry, self.publisher)
+        self.execute_command = ExecuteGameCommand(
+            self.repository, self.registry, self.connections, self.publisher, locks)
+        self.get_player_view = GetPlayerView(self.repository, self.registry)
+        self.send_chat = SendChat(self.repository, self.connections, locks)
+        self.notify_connection = NotifyConnection(self.repository, self.connections, locks)
+
+    async def start(self) -> None:
+        if self._mongo is not None:
+            await self._mongo.admin.command("ping")      # falla rápido si Mongo no responde
+            await self.repository.ensure_indexes()
+
+    async def close(self) -> None:
+        if self._mongo is not None:
+            await self._mongo.close()
+
+    def _build_repository(self, settings: Settings) -> GameRepository:
+        if settings.persistence == "mongo":
+            from pymongo import AsyncMongoClient
+            self._mongo = AsyncMongoClient(settings.mongo_uri, serverSelectionTimeoutMS=5000)
+            return MongoGameRepository(self._mongo[settings.mongo_db]["games"])
+        return InMemoryGameRepository()
+
+    @staticmethod
+    def _build_verifier(settings: Settings) -> TokenVerifier:
+        if settings.auth_mode == "jwt":
+            from ..adapters.security.jwt_token_verifier import JwtTokenVerifier
+            return JwtTokenVerifier(settings.jwks_url, settings.jwt_issuer)
+        return DevTokenVerifier()

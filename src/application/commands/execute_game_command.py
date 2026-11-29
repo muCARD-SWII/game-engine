@@ -1,7 +1,6 @@
-import asyncio
 import json
 import logging
-from collections import defaultdict
+from ..game_locks import GameLocks
 from dataclasses import dataclass
 
 from ...domain.registry import RulesRegistry
@@ -29,16 +28,17 @@ class ExecuteGameCommandInput:
 
 class ExecuteGameCommand:
     def __init__(self, repository: GameRepository, registry: RulesRegistry,
-                 broadcaster: Broadcaster, publisher: EventPublisher):
+             broadcaster: Broadcaster, publisher: EventPublisher,
+             locks: GameLocks | None = None):
         self._repo = repository
         self._registry = registry
         self._broadcaster = broadcaster
         self._publisher = publisher
-        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)   # 1 réplica por partida
+        self._locks = locks or GameLocks()   # 1 réplica por partida
 
     async def execute(self, cmd: ExecuteGameCommandInput) -> list[SequencedEvent]:
         """Lanza DomainError si el comando se rechaza (el estado no cambia): el adaptador responde con `error`."""
-        async with self._locks[cmd.game_id]:        # el lock también ordena los envíos por sequence
+        async with self._locks.for_game(cmd.game_id):        # el lock también ordena los envíos por sequence
             record = await self._repo.get(cmd.game_id)
             if record is None:
                 raise DomainError(ErrorCode.ROOM_NOT_FOUND, cmd.game_id)
