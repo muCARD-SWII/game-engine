@@ -13,13 +13,16 @@ name: mucard-game-engine
 #   MongoDB                localhost:27017
 #   PostgreSQL             localhost:5432
 #   Couchbase UI           http://localhost:8091
+#
+# Todos los puertos se publican solo en 127.0.0.1: el acceso remoto (Tailscale) entra
+# unicamente por el frontend con `tailscale serve`. El Game Engine va en docker-compose.apps.yml.
 
 services:
   kafka:
     image: apache/kafka:3.8.0
     container_name: mucard-kafka
     ports:
-      - "29092:29092"
+      - "127.0.0.1:29092:29092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -50,7 +53,7 @@ services:
     image: provectuslabs/kafka-ui:latest
     container_name: mucard-kafka-ui
     ports:
-      - "8085:8080"
+      - "127.0.0.1:8085:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: mucard
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
@@ -62,7 +65,7 @@ services:
     image: mongo:7
     container_name: mucard-mongo
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
@@ -79,7 +82,7 @@ services:
     image: mongo-express:1.0.2
     container_name: mucard-mongo-express
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       ME_CONFIG_MONGODB_URL: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
       ME_CONFIG_BASICAUTH: "false"
@@ -87,26 +90,6 @@ services:
       mongo:
         condition: service_healthy
 
-  game-engine:
-    build: ${GAME_ENGINE_DIR:-../game-engine}
-    container_name: mucard-game-engine
-    restart: unless-stopped
-    ports:
-      - "8000:8000"
-    environment:
-      PERSISTENCE: mongo
-      MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
-      MONGO_DB: ${MONGO_DB:-mucard_game}
-      AUTH_MODE: ${AUTH_MODE:-jwt}
-      JWKS_URL: http://identity:3001/.well-known/jwks.json
-      JWT_ISSUER: mucard-identity
-      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 10s
   # Contenedor de un solo uso: inicializa el cluster Couchbase y crea el bucket.
   # Las colecciones e indices son de F1.2 (Jhon).
 
