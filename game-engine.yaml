@@ -1,0 +1,94 @@
+# Despliegue del Game Engine (F2.13) en el namespace mucard.
+# Variables y rutas tomadas del repo muCARD-SWII/game-engine
+# (src/infrastructure/config/settings.py, src/main.py, README).
+#
+# Antes de aplicar, crear el Secret (contiene la URI de Mongo con contrasena):
+#   kubectl create secret generic game-engine-secret -n mucard \
+#     --from-literal=MONGO_URI='mongodb://mucard:<MONGO_PASSWORD>@mongo:27017/?authSource=admin'
+#
+# Aplicar:  kubectl apply -f game-engine.yaml
+#
+# AUTH_MODE:
+#   dev -> acepta tokens "dev:<playerId>[:<nickname>]" (SOLO para pruebas, sin Identity)
+#   jwt -> valida RS256 contra el JWKS de Identity (el modo real)
+# Primero se despliega en "dev" para probar el WebSocket a traves de Linkerd,
+# y luego se cambia a "jwt".
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: game-engine-config
+  namespace: mucard
+data:
+  PERSISTENCE: "mongo"
+  MONGO_DB: "mucard_game"
+  AUTH_MODE: "dev"
+  JWKS_URL: "http://identity:3001/.well-known/jwks.json"
+  JWT_ISSUER: "mucard-identity"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: game-engine
+  namespace: mucard
+  labels:
+    app: game-engine
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: game-engine
+  template:
+    metadata:
+      labels:
+        app: game-engine
+      annotations:
+        linkerd.io/inject: enabled
+        # Mongo y Kafka estan fuera de la malla (Docker Compose): no pasan por el proxy.
+        config.linkerd.io/skip-outbound-ports: "9092,27017,5432,8091-8094,11210"
+    spec:
+      containers:
+        - name: game-engine
+          image: mucard/game-engine:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: game-engine-config
+            - secretRef:
+                name: game-engine-secret
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 384Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: game-engine
+  namespace: mucard
+  labels:
+    app: game-engine
+spec:
+  selector:
+    app: game-engine
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

@@ -105,40 +105,9 @@ services:
       retries: 10
     networks: [mucard-net]
 
-  couchbase:
-    image: couchbase:community-7.2.4
-    container_name: mucard-couchbase
-    ports:
-      - "8091-8094:8091-8094"
-      - "11210:11210"
-    volumes:
-      - couchbase-data:/opt/couchbase/var
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8091/pools > /dev/null"]
-      interval: 15s
-      timeout: 5s
-      retries: 20
-      start_period: 30s
-    networks: [mucard-net]
-
   # Contenedor de un solo uso: inicializa el cluster Couchbase y crea el bucket.
   # Las colecciones e indices son de F1.2 (Jhon).
-  couchbase-init:
-    image: couchbase:community-7.2.4
-    container_name: mucard-couchbase-init
-    depends_on:
-      couchbase:
-        condition: service_healthy
-    environment:
-      CB_HOST: couchbase
-      CB_USER: ${COUCHBASE_USER}
-      CB_PASSWORD: ${COUCHBASE_PASSWORD}
-      CB_BUCKET: ${COUCHBASE_BUCKET}
-    volumes:
-      - ./couchbase-init.sh:/init.sh:ro
-    entrypoint: ["/bin/bash", "/init.sh"]
-    restart: "no"
-    networks: [mucard-net]
+
 
 networks:
   mucard-net:
@@ -148,4 +117,3 @@ volumes:
   kafka-data:
   mongo-data:
   postgres-data:
-  couchbase-data:
