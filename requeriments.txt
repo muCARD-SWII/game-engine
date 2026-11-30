@@ -3,3 +3,4 @@ uvicorn[standard]
 PyJWT[crypto]
 prometheus-client
 pymongo>=4.13
+aiokafka
