@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-PyJWT[crypto]
+PyJWT[crypto]>=2.10
 prometheus-client
 pymongo>=4.13
 aiokafka

@@ -22,9 +22,10 @@ metadata:
 data:
   PERSISTENCE: "mongo"
   MONGO_DB: "mucard_game"
-  AUTH_MODE: "dev"
+  AUTH_MODE: "jwt"
   JWKS_URL: "http://identity:3001/.well-known/jwks.json"
   JWT_ISSUER: "mucard-identity"
+  JWT_AUDIENCE: "mucard-api"
 ---
 apiVersion: apps/v1
 kind: Deployment
