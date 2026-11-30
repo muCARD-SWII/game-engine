@@ -19,32 +19,6 @@ name: mucard-apps
 #   INTERNAL_API_KEY=                       # vacio = POST /api/games sin proteccion
 
 services:
-  identity:
-    build: ${IDENTITY_DIR:-../identity-auth-service}
-    container_name: mucard-identity
-    restart: unless-stopped
-    ports:
-      - "3001:3001"
-    environment:
-      PORT: "3001"
-      COUCHBASE_CONNECTION_STRING: couchbase://couchbase
-      COUCHBASE_USERNAME: ${COUCHBASE_USER}
-      COUCHBASE_PASSWORD: ${COUCHBASE_PASSWORD}
-      COUCHBASE_BUCKET: ${COUCHBASE_BUCKET:-users}
-      RSA_PRIVATE_KEY_PATH: /app/keys/private.pem
-      RSA_PUBLIC_KEY_PATH: /app/keys/public.pem
-      JWT_KID: mucard-2026-swii
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
-    volumes:
-      - ${IDENTITY_DIR:-../identity-auth-service}/keys:/app/keys:ro
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://localhost:3001/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 15s
-    networks: [mucard-net]
-
   game-engine:
     build: ${GAME_ENGINE_DIR:-../game-engine}
     container_name: mucard-game-engine
