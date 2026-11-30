@@ -36,8 +36,7 @@ class CreateGame:
             sequenced.append(SequencedEvent(record.sequence, e))
         await self._repo.save(record)
         try:
-            await self._publisher.publish(data.game_id,
-                                          to_integration_events(data.game_id, data.mode, sequenced))
+                        await self._publisher.publish(data.game_id, to_integration_events(session, sequenced))
         except Exception:
             logger.exception("No se pudo publicar a Kafka (partida %s)", data.game_id)
         return sequenced
