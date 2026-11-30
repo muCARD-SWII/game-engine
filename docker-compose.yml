@@ -41,7 +41,6 @@ services:
       timeout: 10s
       retries: 10
       start_period: 20s
-    networks: [mucard-net]
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -54,7 +53,6 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    networks: [mucard-net]
 
   mongo:
     image: mongo:7
@@ -72,7 +70,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-    networks: [mucard-net]
 
   mongo-express:
     image: mongo-express:1.0.2
@@ -85,33 +82,9 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
-    networks: [mucard-net]
-
-  postgres:
-    image: postgres:16
-    container_name: mucard-postgres
-    ports:
-      - "5432:5432"
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    networks: [mucard-net]
 
   # Contenedor de un solo uso: inicializa el cluster Couchbase y crea el bucket.
   # Las colecciones e indices son de F1.2 (Jhon).
-
-
-networks:
-  mucard-net:
-    name: mucard-net
 
 volumes:
   kafka-data:
