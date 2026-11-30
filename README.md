@@ -8,8 +8,8 @@ y se comunica con los clientes por WebSocket. Juegos: **Solo**, **SixSeven** y *
 - Los comandos de los jugadores se validan en el dominio; el servidor es la única fuente de verdad
 
 > Estado actual: dominio de los 3 juegos, capa de aplicación, WebSocket, persistencia en Mongo.
-> La publicación a Kafka está simulada (`NullEventPublisher`) y el JWT real (RS256/JWKS) está escrito pero
-> pendiente de probar con el servicio Identity. Mientras tanto se usa un token de desarrollo.
+> La autenticación usa el JWT RS256 de Identity validado contra su JWKS (`AUTH_MODE=jwt`).
+> El token de desarrollo (`AUTH_MODE=dev`) queda solo para pruebas sin Identity.
 
 ## Estructura
 
@@ -45,7 +45,7 @@ src/
 ```
 fastapi
 uvicorn[standard]
-PyJWT[crypto]
+PyJWT[crypto]>=2.10
 prometheus-client
 pymongo>=4.13
 ```
@@ -77,9 +77,10 @@ uvicorn src.main:app --reload --port 8000 --env-file .env
 | `PERSISTENCE` | `memory` \| `mongo` | `memory` | `memory` pierde las partidas al reiniciar |
 | `MONGO_URI` | URI | `mongodb://localhost:27017` | Ej: `mongodb://mucard:mucard_dev@localhost:27017/?authSource=admin` |
 | `MONGO_DB` | texto | `mucard_game` | Base de datos |
-| `AUTH_MODE` | `dev` \| `jwt` | `dev` | `dev` acepta tokens `dev:<playerId>[:<nickname>]` (NO usar en producción) |
-| `JWKS_URL` | URL | — | Endpoint JWKS de Identity (solo `AUTH_MODE=jwt`) |
-| `JWT_ISSUER` | texto | — | Valor esperado del claim `iss` (solo `AUTH_MODE=jwt`) |
+| `AUTH_MODE` | `dev` \| `jwt` | `dev` | `jwt` valida el JWT de Identity. `dev` acepta `dev:<playerId>[:<nickname>]` (NO usar en producción). Debe coincidir con `VITE_GAME_AUTH_MODE` del frontend |
+| `JWKS_URL` | URL | — | JWKS de Identity, p. ej. `http://localhost:3001/.well-known/jwks.json` (obligatorio con `jwt`) |
+| `JWT_ISSUER` | texto | `mucard-identity` | Valor esperado del claim `iss` |
+| `JWT_AUDIENCE` | texto | `mucard-api` | Valor esperado del claim `aud` (vacío = no se valida) |
 | `INTERNAL_API_KEY` | texto | vacío | Si se define, `POST /api/games` exige el header `X-Internal-Key` |
 
 No suba `.env` al repositorio; suba un `.env.example` sin secretos.
@@ -128,6 +129,8 @@ ws://localhost:8000/ws/games/{gameId}?token=<token>
 ```
 
 - El `playerId` sale del token (`sub` en JWT). Debe ser uno de los `playerId` con los que se creó la partida.
+- **JWT de Identity** (`AUTH_MODE=jwt`): el mismo token que devuelve `POST /auth/login`. Se valida RS256 con la clave del JWKS (según `kid`), más `iss=mucard-identity`, `aud=mucard-api` y `exp`.
+  - `ws://localhost:8000/ws/games/g1?token=<JWT>`
 - **Token de desarrollo** (`AUTH_MODE=dev`): `dev:<playerId>[:<nickname>]`
   - `ws://localhost:8000/ws/games/g1?token=dev:p1:Ana`
   - `ws://localhost:8000/ws/games/g1?token=dev:p2:Diego`

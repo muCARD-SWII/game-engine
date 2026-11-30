@@ -1,3 +1,5 @@
+import logging
+
 from ...application.commands.create_game import CreateGame
 from ...application.commands.execute_game_command import ExecuteGameCommand
 from ...application.commands.notify_connection import NotifyConnection
@@ -14,6 +16,8 @@ from ..adapters.persistence.mongo_game_repository import MongoGameRepository
 from ..adapters.security.dev_token_verifier import DevTokenVerifier
 from ..adapters.websocket.connection_manager import ConnectionManager
 from .settings import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class Container:
@@ -65,6 +69,11 @@ class Container:
     @staticmethod
     def _build_verifier(settings: Settings) -> TokenVerifier:
         if settings.auth_mode == "jwt":
+            if not settings.jwks_url or not settings.jwt_issuer:
+                raise RuntimeError("AUTH_MODE=jwt requiere JWKS_URL y JWT_ISSUER")
             from ..adapters.security.jwt_token_verifier import JwtTokenVerifier
-            return JwtTokenVerifier(settings.jwks_url, settings.jwt_issuer)
+            return JwtTokenVerifier(settings.jwks_url, settings.jwt_issuer, settings.jwt_audience)
+        if settings.auth_mode != "dev":
+            raise RuntimeError(f"AUTH_MODE desconocido: {settings.auth_mode!r} (usar dev | jwt)")
+        logger.warning("AUTH_MODE=dev: se aceptan tokens 'dev:<playerId>' SIN seguridad. No usar en producción.")
         return DevTokenVerifier()
