@@ -3,6 +3,10 @@ name: mucard-game-engine
 # Infraestructura compartida de muCARD (F0.7)
 # Uso: cp .env.example .env && docker compose up -d
 #
+# Red compartida: todos los servicios se unen a "mucard-net", la misma que usan el Lobby
+# (lobby-engine_service) y docker-compose.apps.yml, para que lleguen a kafka:9092 por nombre.
+# Crearla una sola vez:  docker network create mucard-net
+#
 # Puertos en el host:
 #   Kafka (desde el host)  localhost:29092
 #   Kafka UI               http://localhost:8085
@@ -111,3 +115,9 @@ volumes:
   mongo-data:
   postgres-data:
   
+
+# Todos los servicios usan la red externa mucard-net (ver encabezado).
+networks:
+  default:
+    name: mucard-net
+    external: true
