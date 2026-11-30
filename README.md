@@ -360,11 +360,175 @@ Respuesta `error` con `code`. Catálogo completo en el documento del protocolo.
 | SixSeven | `PLAYER_ALREADY_STOOD`, `PLAYER_FROZEN`, `NO_FREEZE_AVAILABLE`, `NO_MINUS_AVAILABLE`, `TARGET_NOT_ELIGIBLE` |
 | Stop99 | `STOP99_CARD_NOT_PLAYABLE` |
 
-## Pendiente
+## Kafka (eventos de integración)
 
-- Publicación real a Kafka (`KafkaEventPublisher`) y contrato de topics (F0.4)
-- Pruebas con JWT real de Identity (`AUTH_MODE=jwt`)
-- Métricas de negocio y `/metrics` completo
-- Dockerfile y despliegue en Kind
-- Temporizador de turno / política de desconexión
-- Pruebas automatizadas
+El Game Engine publica en Kafka **hechos importantes ya ocurridos** en las partidas, para que otros servicios
+(Lobby, estadísticas, auditoría) reaccionen sin hablar directamente con el motor. Es comunicación **de salida**:
+el Engine no consume nada de Kafka (las partidas se crean por `POST /api/games`).
+
+Los eventos de Kafka son un resumen **público**: nunca incluyen manos, vistas, chat ni conexiones.
+Lo que ven los jugadores en tiempo real viaja por WebSocket, no por Kafka.
+
+### Topics
+
+| Topic | Eventos | Uso |
+|---|---|---|
+| `mucard.game.lifecycle` | `GameStarted`, `PlayerAbandoned`, `PlayerEliminated`, `GameFinished` | Lobby / estadísticas (pocos mensajes por partida) |
+| `mucard.game.activity` | `CardPlayed`, `TurnAdvanced` | Auditoría y analítica (alto volumen: uno por carta y por turno) |
+
+- **Clave del mensaje:** `gameId`. Todos los eventos de una partida van a la misma partición y llegan **en orden** a quien los consuma.
+- **Valor:** JSON UTF-8 (envelope descrito abajo).
+- **Header:** `eventType` (ej. `GameFinished`), para filtrar sin deserializar el valor.
+- **Particiones:** 3 por topic, replicación 1 (un solo broker en desarrollo).
+- No hay orden garantizado **entre** los dos topics, solo dentro de cada uno.
+
+### Envelope
+
+Todos los eventos comparten esta estructura:
+
+```json
+{
+  "eventId": "g1:12",
+  "type": "GameFinished",
+  "version": 1,
+  "gameId": "g1",
+  "mode": "SOLO",
+  "sequence": 12,
+  "occurredAt": "2026-11-29T22:10:00.123Z",
+  "payload": { }
+}
+```
+
+| Campo | Tipo | Descripción |
+|---|---|---|
+| `eventId` | string | `{gameId}:{sequence}`. Único y determinista: **úselo para deduplicar** |
+| `type` | string | Nombre del evento (tabla de abajo) |
+| `version` | int | Versión del esquema del evento (hoy `1`) |
+| `gameId` | string | Id de la partida (el mismo que envía el Lobby en `POST /api/games`) |
+| `mode` | string | `SOLO`, `SIXSEVEN` o `STOP99` |
+| `sequence` | int | Contador de la partida (el mismo que ven los clientes por WebSocket). Crece, pero puede tener saltos |
+| `occurredAt` | string | ISO-8601 en UTC. Todos los eventos generados por un mismo comando comparten el valor |
+| `payload` | object | Contenido específico del evento |
+
+### Catálogo de eventos
+
+| Evento | Topic | Cuándo se emite | Juegos |
+|---|---|---|---|
+| `GameStarted` | lifecycle | Al crear la partida (`POST /api/games`), **no** cuando se conectan los jugadores | Todos |
+| `PlayerAbandoned` | lifecycle | Un jugador **activo** manda `LEAVE_GAME` (los eliminados que se van no lo generan) | Todos |
+| `PlayerEliminated` | lifecycle | Un jugador queda eliminado | Stop99 |
+| `GameFinished` | lifecycle | Termina la partida | Todos |
+| `CardPlayed` | activity | Se juega una carta | Solo, Stop99 |
+| `TurnAdvanced` | activity | Empieza el turno de un jugador | Todos |
+
+#### `GameStarted`
+`players` va en orden de asiento.
+```json
+{"players": [{"playerId": "uuid-1", "username": "Ana"}, {"playerId": "uuid-2", "username": "Diego"}]}
+```
+
+#### `PlayerAbandoned`
+```json
+{"playerId": "uuid-2"}
+```
+
+#### `PlayerEliminated`
+`reason`: `OVER_99` (se pasó de 99) o `CANNOT_PLAY_TWO` (debía jugar dos cartas y no pudo).
+```json
+{"playerId": "uuid-3", "reason": "OVER_99"}
+```
+
+#### `GameFinished`
+- `winnerId`: ganador (posición 1).
+- `endReason`: `NORMAL` (terminó por las reglas del juego) o `ABANDONMENT` (terminó porque los demás abandonaron).
+- `results`: todos los jugadores ordenados por `position` (1 = primero). Incluye a quienes abandonaron o fueron eliminados, al final.
+- `score`: puntaje final, **solo en SixSeven**; en Solo y Stop99 es `null`.
+
+```json
+{
+  "winnerId": "uuid-1",
+  "endReason": "NORMAL",
+  "results": [
+    {"playerId": "uuid-1", "position": 1, "score": 214},
+    {"playerId": "uuid-2", "position": 2, "score": 187}
+  ]
+}
+```
+
+#### `CardPlayed`
+`color` puede ser `null` (comodines y cartas de Stop99); `value` solo aparece en cartas con valor numérico.
+```json
+{"playerId": "uuid-1", "card": {"cardId": "r7-1", "color": "red", "type": "NUMBER", "value": 7}}
+```
+
+#### `TurnAdvanced`
+`playerId` es el jugador al que le toca ahora.
+```json
+{"playerId": "uuid-2"}
+```
+
+Ejemplo de mensaje completo (`mucard.game.lifecycle`, clave `g1`):
+```json
+{
+  "eventId": "g1:57", "type": "GameFinished", "version": 1, "gameId": "g1", "mode": "SIXSEVEN",
+  "sequence": 57, "occurredAt": "2026-11-29T22:10:00.123Z",
+  "payload": {
+    "winnerId": "uuid-1", "endReason": "NORMAL",
+    "results": [
+      {"playerId": "uuid-1", "position": 1, "score": 214},
+      {"playerId": "uuid-2", "position": 2, "score": 187}
+    ]
+  }
+}
+```
+
+### Garantías y cómo consumir
+
+- **At-least-once:** un evento puede llegar más de una vez. **Deduplique por `eventId`.**
+- **Orden:** garantizado por partida dentro de cada topic (por la clave `gameId`).
+- **Best-effort:** si Kafka no responde, la partida sigue y esos eventos se pierden (queda un error en el log del Engine). No hay outbox todavía.
+- **Compatibilidad:** se pueden agregar campos nuevos sin cambiar `version`, así que **ignore los campos y los `type` que no conozca**. Un cambio incompatible subirá `version`.
+- **Consumer group:** use uno propio por servicio (ej. `lobby-stats`) y confirme el offset **después** de procesar el evento. Con `auto.offset.reset=earliest` leerá el historial al empezar.
+- **Dirección del broker:** desde su máquina `localhost:29092`; desde otro contenedor o desde Kind `kafka:9092`.
+
+Ejemplo de consumidor (Python, `pip install aiokafka`):
+```python
+import asyncio, json
+from aiokafka import AIOKafkaConsumer
+
+async def main():
+    consumer = AIOKafkaConsumer(
+        "mucard.game.lifecycle", bootstrap_servers="localhost:29092",
+        group_id="lobby-stats", enable_auto_commit=False, auto_offset_reset="earliest")
+    await consumer.start()
+    try:
+        async for msg in consumer:
+            event = json.loads(msg.value)
+            print(event["type"], event["gameId"], event["payload"])   # aquí: deduplicar por eventId y procesar
+            await consumer.commit()
+    finally:
+        await consumer.stop()
+
+asyncio.run(main())
+```
+
+Para ver los mensajes sin escribir código: Kafka UI en http://localhost:8085 → Topics, o
+```
+docker exec mucard-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic mucard.game.lifecycle --from-beginning
+```
+
+### Configuración y arranque
+
+Variables del Game Engine:
+
+| Variable | Valores | Por defecto | Descripción |
+|---|---|---|---|
+| `MESSAGING` | `null` \| `kafka` | `null` | `kafka` publica los eventos; `null` los descarta |
+| `KAFKA_BOOTSTRAP_SERVERS` | `host:puerto` | `localhost:29092` | Con `MESSAGING=kafka`, el Engine falla al arrancar si no hay conexión |
+
+Levantar Kafka y crear los topics (los topics se crean **una vez por cada Kafka**; no viajan con el repositorio):
+```
+docker compose up -d kafka kafka-ui
+
+docker exec mucard-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic mucard.game.lifecycle --partitions 3 --replication-factor 1
+docker exec mucard-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server

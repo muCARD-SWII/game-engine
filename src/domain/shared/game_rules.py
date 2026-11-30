@@ -129,8 +129,9 @@ class GameRules(ABC):
         for c in p.hand:
             s.deck.discard(c)
         p.hand = []
-        events = [left_game(pid), player_left(pid)]
-        if was_active:
+        events = [left_game(pid)]
+        if was_active:                                     # PLAYER_LEFT = un jugador ACTIVO abandonó
+            events.append(player_left(pid))
             s.out_order.append(pid)
             events += self._on_player_out(s, pid, was_current)
         return events

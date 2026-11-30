@@ -67,8 +67,7 @@ class ExecuteGameCommand:
             await self._send_events(cmd.game_id, sequenced)
             await self._send_all_views(record, cmd.player_id, cmd.command_id)
             try:   # best-effort: si Kafka cae, la partida sigue (luego se puede pasar a outbox)
-                await self._publisher.publish(
-                    cmd.game_id, to_integration_events(cmd.game_id, session.mode, sequenced))
+                            await self._publisher.publish(cmd.game_id, to_integration_events(session, sequenced))
             except Exception:
                 logger.exception("No se pudo publicar a Kafka (partida %s)", cmd.game_id)
             return sequenced

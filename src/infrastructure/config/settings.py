@@ -11,6 +11,8 @@ class Settings:
     persistence: str = "memory"     # memory | mongo
     mongo_uri: str = "mongodb://localhost:27017"
     mongo_db: str = "mucard_game"
+    messaging: str = "null"         # null | kafka
+    kafka_bootstrap_servers: str = "localhost:29092"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -20,4 +22,6 @@ class Settings:
                    internal_api_key=os.getenv("INTERNAL_API_KEY", ""),
                    persistence=os.getenv("PERSISTENCE", "memory"),
                    mongo_uri=os.getenv("MONGO_URI", "mongodb://localhost:27017"),
-                   mongo_db=os.getenv("MONGO_DB", "mucard_game"))
+                   mongo_db=os.getenv("MONGO_DB", "mucard_game"),
+                   messaging=os.getenv("MESSAGING", "null"),
+                   kafka_bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"))

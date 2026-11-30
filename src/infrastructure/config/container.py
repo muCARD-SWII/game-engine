@@ -3,6 +3,7 @@ from ...application.commands.execute_game_command import ExecuteGameCommand
 from ...application.commands.notify_connection import NotifyConnection
 from ...application.commands.send_chat import SendChat
 from ...application.game_locks import GameLocks
+from ...application.ports.event_publisher import EventPublisher
 from ...application.ports.game_repository import GameRepository
 from ...application.ports.token_verifier import TokenVerifier
 from ...application.queries.get_player_view import GetPlayerView
@@ -19,9 +20,10 @@ class Container:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._mongo = None
+        self._kafka = None
         self.registry = build_default_registry()
         self.repository = self._build_repository(settings)
-        self.publisher = NullEventPublisher()           # -> Kafka después
+        self.publisher = self._build_publisher(settings)
         self.connections = ConnectionManager()
         self.token_verifier = self._build_verifier(settings)
         locks = GameLocks()
@@ -37,8 +39,12 @@ class Container:
         if self._mongo is not None:
             await self._mongo.admin.command("ping")      # falla rápido si Mongo no responde
             await self.repository.ensure_indexes()
+        if self._kafka is not None:
+            await self._kafka.start()                    # falla rápido si Kafka no responde
 
     async def close(self) -> None:
+        if self._kafka is not None:
+            await self._kafka.stop()
         if self._mongo is not None:
             await self._mongo.close()
 
@@ -48,6 +54,13 @@ class Container:
             self._mongo = AsyncMongoClient(settings.mongo_uri, serverSelectionTimeoutMS=5000)
             return MongoGameRepository(self._mongo[settings.mongo_db]["games"])
         return InMemoryGameRepository()
+
+    def _build_publisher(self, settings: Settings) -> EventPublisher:
+        if settings.messaging == "kafka":
+            from ..adapters.messaging.kafka_event_publisher import KafkaEventPublisher
+            self._kafka = KafkaEventPublisher(settings.kafka_bootstrap_servers)
+            return self._kafka
+        return NullEventPublisher()
 
     @staticmethod
     def _build_verifier(settings: Settings) -> TokenVerifier:
