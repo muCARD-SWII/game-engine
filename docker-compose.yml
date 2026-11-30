@@ -83,6 +83,26 @@ services:
       mongo:
         condition: service_healthy
 
+  game-engine:
+    build: ${GAME_ENGINE_DIR:-../game-engine}
+    container_name: mucard-game-engine
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      PERSISTENCE: mongo
+      MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
+      MONGO_DB: ${MONGO_DB:-mucard_game}
+      AUTH_MODE: ${AUTH_MODE:-jwt}
+      JWKS_URL: http://identity:3001/.well-known/jwks.json
+      JWT_ISSUER: mucard-identity
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
   # Contenedor de un solo uso: inicializa el cluster Couchbase y crea el bucket.
   # Las colecciones e indices son de F1.2 (Jhon).
 
