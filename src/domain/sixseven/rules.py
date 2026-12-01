@@ -18,7 +18,7 @@ class SixSevenRules(GameRules):
     mode = GameMode.SIXSEVEN
     min_players = 2
     max_players = 4
-    TARGET_POINTS = 200
+    TARGET_POINTS = 2000
     ROUND_BONUS = 20      # al que más puntos sumó en la ronda
     SEVEN_BONUS = 15      # por 7 numéricas únicas (la regla dice "bono fijo" sin valor)
     UNIQUE_TO_WIN = 7

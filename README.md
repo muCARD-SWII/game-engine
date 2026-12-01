@@ -437,7 +437,7 @@ Reglas:
 ### SixSeven
 
 Cada jugador tiene un turno por ronda: roba cartas una a una y decide cuándo plantarse. Modo de 2 a 4 jugadores.
-Gana quien llega a **200 puntos** al cerrar una ronda, si no hay empate en la cima; si hay empate, se juega otra ronda.
+Gana quien llega a **2000 puntos** al cerrar una ronda, si no hay empate en la cima; si hay empate, se juega otra ronda.
 
 | Acción | Payload | Notas |
 |---|---|---|
