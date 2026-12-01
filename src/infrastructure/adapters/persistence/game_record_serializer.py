@@ -58,7 +58,8 @@ def _state_to_doc(mode: GameMode, st) -> dict:
     if mode == GameMode.SOLO:
         return {"topCard": st.top_card.to_dict(), "currentColor": st.current_color.value,
                 "drawn": st.drawn, "drawnCardId": st.drawn_card_id,
-                "soloPending": st.solo_pending, "advanceSteps": st.advance_steps}
+                "soloPrecalled": st.solo_precalled, "soloExposed": st.solo_exposed,
+                "advanceSteps": st.advance_steps}
     if mode == GameMode.STOP99:
         return {"total": st.total, "playsRemaining": st.plays_remaining, "nextPlays": st.next_plays}
     return {"targetPoints": st.target_points, "scores": _pairs(st.scores),
@@ -70,8 +71,10 @@ def _state_to_doc(mode: GameMode, st) -> dict:
 
 def _state_from_doc(mode: GameMode, d: dict):
     if mode == GameMode.SOLO:
-        return SoloState(Card.from_dict(d["topCard"]), Color(d["currentColor"]), d["drawn"],
-                         d["drawnCardId"], d["soloPending"], d["advanceSteps"])
+        return SoloState(top_card=Card.from_dict(d["topCard"]), current_color=Color(d["currentColor"]),
+                         drawn=d["drawn"], drawn_card_id=d["drawnCardId"],
+                         solo_precalled=d.get("soloPrecalled", False), solo_exposed=d.get("soloExposed"),
+                         advance_steps=d["advanceSteps"])
     if mode == GameMode.STOP99:
         return Stop99State(d["total"], d["playsRemaining"], d["nextPlays"])
     return SixSevenState(

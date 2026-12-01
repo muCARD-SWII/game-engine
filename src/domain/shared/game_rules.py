@@ -38,6 +38,7 @@ class GameRules(ABC):
     mode: GameMode
     min_players: int = 2
     max_players: int = 4
+    OUT_OF_TURN_ACTIONS: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------------ API pública
     def start(self, s: GameSession) -> list[DomainEvent]:
@@ -69,7 +70,7 @@ class GameRules(ABC):
         if handler is None:                                # existe en el protocolo, pero no en este juego
             raise DomainError(ErrorCode.ACTION_NOT_ALLOWED_IN_MODE, action)
         self._precheck(s, player_id, action)
-        if s.current_player_id != player_id:
+        if s.current_player_id != player_id and action not in self.OUT_OF_TURN_ACTIONS:
             raise DomainError(ErrorCode.NOT_YOUR_TURN)
         if action not in self.allowed_actions(self.player_mode(s, player_id)):
             raise DomainError(ErrorCode.ACTION_NOT_ALLOWED_IN_MODE, action)
