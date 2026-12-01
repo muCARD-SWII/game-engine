@@ -3,7 +3,7 @@ from ..shared.card import Card, CardType, Color
 from ..shared.deck import Deck
 from ..shared.errors import DomainError, ErrorCode
 from ..shared.events import (DomainEvent, EventName, card_drawn, card_played, direction_changed,
-                             turn_changed, turn_skipped)
+                             solo_caught, turn_changed, turn_skipped)
 from ..shared.game_rules import GameRules, Handler, PlayerMode
 from ..shared.game_session import GameMode, GameSession
 from ..shared.payload import validate_payload
@@ -18,6 +18,7 @@ class SoloRules(GameRules):
     HAND_SIZE = 7
     SOLO_PENALTY = 2
     RESTRICT_DRAW_FOUR = False   # True activa DRAW_FOUR_NOT_ALLOWED (regla opcional del protocolo)
+    OUT_OF_TURN_ACTIONS = frozenset({Action.CALL_SOLO})   # los rivales pueden pillar fuera de turno
 
     # ------------------------------------------------------------------ configuración
     def _setup(self, s: GameSession) -> list[DomainEvent]:
@@ -36,20 +37,19 @@ class SoloRules(GameRules):
     def _active_mode(self, s: GameSession, pid: str) -> str:
         if s.current_player_id != pid:
             return PlayerMode.WAITING
-        if s.state.solo_pending:
-            return SoloMode.SOLO_PENDING
         return SoloMode.DRAWN if s.state.drawn else PlayerMode.IN_TURN
 
     def allowed_actions(self, mode: str) -> set[str]:
         turn = {Action.DRAW_CARD, Action.PLAY_CARD, Action.PASS_TURN, Action.CALL_SOLO}
         return {PlayerMode.IN_TURN: turn, SoloMode.DRAWN: turn,
-                SoloMode.SOLO_PENDING: {Action.CALL_SOLO, Action.PASS_TURN}}.get(mode, set())
+                PlayerMode.WAITING: {Action.CALL_SOLO}}.get(mode, set())
 
     def table_view(self, s: GameSession) -> dict:
         st: SoloState = s.state
         return {"players": self._players_public(s), "currentTurn": s.current_player_id,
                 "direction": s.turn_order.direction, "topCard": st.top_card.to_dict(),
-                "currentColor": st.current_color.value, "drawnThisTurn": st.drawn}
+                "currentColor": st.current_color.value, "drawnThisTurn": st.drawn,
+                "soloExposed": st.solo_exposed, "soloPrecalled": st.solo_precalled}
 
     # ------------------------------------------------------------------ comandos
     def _draw(self, s, pid, payload) -> list[DomainEvent]:
@@ -57,6 +57,7 @@ class SoloRules(GameRules):
         st: SoloState = s.state
         if st.drawn:
             raise DomainError(ErrorCode.ALREADY_DRAWN)
+        st.solo_exposed = None                 # el siguiente jugador ya actuó: se cierra la ventana
         card = s.deck.draw()
         st.drawn = True
         if card is None:                       # mazo y descarte agotados: el turno pasa
@@ -93,6 +94,7 @@ class SoloRules(GameRules):
             raise DomainError(ErrorCode.DRAW_FOUR_NOT_ALLOWED)
 
         # ---- validado: a partir de aquí se muta
+        st.solo_exposed = None                 # cierra la ventana del jugador anterior
         p.remove(card.card_id)
         s.deck.discard(st.top_card)
         st.top_card = card
@@ -113,28 +115,33 @@ class SoloRules(GameRules):
             events += self._force_draw(s, victim, n)
             events.append(turn_skipped(victim)); steps = 2
         st.advance_steps = steps
-        if len(p.hand) == 1:                               # debe cantar ¡SOLO! antes de cerrar el turno
-            st.solo_pending = True
-            return events
-        return events + self._end_turn(s)
+        if len(p.hand) == 1 and not st.solo_precalled:     # quedó con 1 sin cantar: ventana abierta
+            st.solo_exposed = pid
+        return events + self._end_turn(s)                  # el turno siempre termina normal
 
     def _pass(self, s, pid, payload) -> list[DomainEvent]:
         validate_payload(payload)
         st: SoloState = s.state
-        if st.solo_pending:                                # no cantó ¡SOLO!: penalización automática
-            return self._force_draw(s, pid, self.SOLO_PENALTY) + self._end_turn(s)
         if not st.drawn:
             raise DomainError(ErrorCode.MUST_DRAW_BEFORE_PASS)
+        st.solo_exposed = None
         return self._end_turn(s)
 
     def _call_solo(self, s, pid, payload) -> list[DomainEvent]:
+        """Se resuelve sin importar de quién es el turno; el primero en procesarse gana (GameLocks)."""
         validate_payload(payload)
-        if len(s.players[pid].hand) != 1:
-            raise DomainError(ErrorCode.SOLO_NOT_APPLICABLE)
-        events = [DomainEvent(EventName.SOLO, {"playerId": pid})]
-        if s.state.solo_pending:
-            events += self._end_turn(s)
-        return events
+        st: SoloState = s.state
+        if st.solo_exposed == pid:                         # se salva a sí mismo
+            st.solo_exposed = None
+            return [DomainEvent(EventName.SOLO, {"playerId": pid})]
+        if st.solo_exposed:                                # otro lo pilla
+            victim, st.solo_exposed = st.solo_exposed, None
+            return [solo_caught(victim, pid)] + self._force_draw(s, victim, self.SOLO_PENALTY)
+        if (s.current_player_id == pid and len(s.players[pid].hand) == 2
+                and not st.solo_precalled):                # canto previo: nadie más puede pillarlo
+            st.solo_precalled = True
+            return [DomainEvent(EventName.SOLO, {"playerId": pid, "early": True})]
+        raise DomainError(ErrorCode.SOLO_NOT_APPLICABLE)
 
     # ------------------------------------------------------------------ internos
     def _is_playable(self, card: Card, st: SoloState) -> bool:
@@ -152,7 +159,7 @@ class SoloRules(GameRules):
 
     def _reset_turn(self, st: SoloState) -> int:
         steps = st.advance_steps
-        st.drawn, st.drawn_card_id, st.solo_pending, st.advance_steps = False, None, False, 1
+        st.drawn, st.drawn_card_id, st.solo_precalled, st.advance_steps = False, None, False, 1
         return steps
 
     def _end_turn(self, s) -> list[DomainEvent]:
@@ -160,6 +167,8 @@ class SoloRules(GameRules):
         return [turn_changed(s.turn_order.advance(steps))]
 
     def _on_player_out(self, s, pid, was_current) -> list[DomainEvent]:
+        if s.state.solo_exposed == pid:
+            s.state.solo_exposed = None
         s.turn_order.remove(pid)
         events = self._finish_if_last(s)
         if events:
