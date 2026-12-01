@@ -109,7 +109,7 @@ services:
       JWKS_URL: http://identity:3001/.well-known/jwks.json
       JWT_ISSUER: mucard-identity
       JWT_AUDIENCE: mucard-api
-      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
     depends_on:
       mongo:
         condition: service_healthy
