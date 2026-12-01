@@ -1,96 +1,190 @@
 # muCARD — Game Engine
 
-Servicio de juegos de cartas en tiempo real de muCARD. Mantiene el estado autoritativo de cada partida
-y se comunica con los clientes por WebSocket. Juegos: **Solo**, **SixSeven** y **Stop99**.
+Servicio que mantiene el estado autoritativo de cada partida de cartas de muCARD y lo comunica a los
+jugadores por WebSocket. Juegos soportados: **Solo**, **SixSeven** y **Stop99**.
 
-- Python + FastAPI, MongoDB, WebSocket, Kafka (pendiente)
-- Arquitectura hexagonal con DDD
-- Los comandos de los jugadores se validan en el dominio; el servidor es la única fuente de verdad
+- Python 3.10+ (la imagen Docker usa 3.12), FastAPI + uvicorn
+- Persistencia en MongoDB (o en memoria, para pruebas)
+- Eventos de integración hacia Kafka (solo salida)
+- Arquitectura hexagonal (dominio, aplicación, adaptadores)
+- El servidor es la única fuente de verdad: los comandos se validan en el dominio antes de cambiar el estado
 
-> Estado actual: dominio de los 3 juegos, capa de aplicación, WebSocket, persistencia en Mongo.
-> La autenticación usa el JWT RS256 de Identity validado contra su JWKS (`AUTH_MODE=jwt`).
-> El token de desarrollo (`AUTH_MODE=dev`) queda solo para pruebas sin Identity.
+## Índice
 
-## Estructura
+1. [Arquitectura](#arquitectura)
+2. [Levantar con Docker](#levantar-con-docker)
+3. [Desarrollo local](#desarrollo-local)
+4. [Variables de entorno](#variables-de-entorno)
+5. [API HTTP](#api-http)
+6. [WebSocket](#websocket)
+7. [Acciones por juego](#acciones-por-juego)
+8. [Eventos WebSocket](#eventos-websocket)
+9. [Eventos Kafka](#eventos-kafka)
+10. [Documentación Swagger, métricas y monitoreo](#documentación-swagger-métricas-y-monitoreo)
+11. [Pruebas manuales](#pruebas-manuales)
+12. [Limitaciones conocidas](#limitaciones-conocidas)
+
+## Arquitectura
+
+El código sigue una arquitectura hexagonal. Las dependencias apuntan hacia el dominio: el dominio no importa
+nada de la aplicación ni de la infraestructura.
 
 ```
 src/
-├── main.py                         # app FastAPI, routers, /health, /metrics
-├── domain/                         # reglas puras, sin dependencias externas
-│   ├── shared/                     # Card, Deck, Player, TurnOrder, GameSession, GameRules, errores, eventos
-│   ├── solo/  sixseven/  stop99/   # reglas, estado y baraja de cada juego
-│   └── registry.py                 # GameMode -> GameRules
-├── application/
-│   ├── commands/                   # CreateGame, ExecuteGameCommand, SendChat, NotifyConnection
-│   ├── queries/                    # GetPlayerView
-│   ├── ports/                      # GameRepository, Broadcaster, EventPublisher, TokenVerifier
-│   ├── envelopes.py                # mensajes de salida (event, view, error)
-│   └── integration_events.py       # eventos de dominio -> eventos de integración (Kafka)
+├── main.py                       # composición: app FastAPI, lifespan, /health y /metrics
+├── domain/                       # reglas puras de juego, sin dependencias externas
+│   ├── shared/                   # GameSession, GameRules (Strategy), Card, Deck, Player, TurnOrder,
+│   │                             # DomainError/ErrorCode, DomainEvent/EventName, validación de payload, Action
+│   ├── solo/  sixseven/  stop99/ # reglas (rules.py), estado (state.py) y baraja (deck.py) de cada juego
+│   └── registry.py               # GameMode -> GameRules
+├── application/                  # casos de uso y puertos
+│   ├── commands/                 # CreateGame, ExecuteGameCommand, SendChat, NotifyConnection
+│   ├── queries/                  # GetPlayerView
+│   ├── ports/                    # GameRepository, Broadcaster, EventPublisher, TokenVerifier
+│   ├── envelopes.py              # mensajes de salida: event, view, error
+│   ├── integration_events.py     # eventos de dominio -> eventos de integración (Kafka)
+│   └── game_locks.py             # un lock asyncio por partida
 └── infrastructure/
-    ├── config/                     # settings (env) y container (inyección de dependencias)
+    ├── config/                   # settings.py (variables de entorno) y container.py (inyección de dependencias)
     └── adapters/
-        ├── websocket/              # endpoint WS, ConnectionManager, rate limiter
-        ├── http/                   # POST /api/games
-        ├── persistence/            # repositorio en memoria y Mongo, serializador
-        ├── security/               # verificador de token dev y JWT RS256
-        └── messaging/              # publicador a Kafka (simulado por ahora)
+        ├── http/                 # games_router.py: POST /api/games
+        ├── websocket/            # game_socket.py (endpoint), connection_manager.py, rate_limiter.py
+        ├── persistence/          # in_memory_game_repository.py, mongo_game_repository.py, game_record_serializer.py
+        ├── security/             # dev_token_verifier.py (desarrollo), jwt_token_verifier.py (RS256 con JWKS)
+        └── messaging/            # kafka_event_publisher.py, null_event_publisher.py
 ```
 
-## Requisitos
+**Puertos y adaptadores**
 
-- Python 3.10 o superior (probado con 3.14)
-- Docker (para MongoDB)
+| Puerto (`application/ports`) | Adaptadores | Elegido por |
+|---|---|---|
+| `GameRepository` | `InMemoryGameRepository`, `MongoGameRepository` | `PERSISTENCE` |
+| `Broadcaster` | `ConnectionManager` (conexiones WebSocket del proceso) | fijo |
+| `EventPublisher` | `KafkaEventPublisher`, `NullEventPublisher` | `MESSAGING` |
+| `TokenVerifier` | `DevTokenVerifier`, `JwtTokenVerifier` | `AUTH_MODE` |
 
-`requirements.txt`:
+**Flujo de un comando**: el adaptador WebSocket parsea el mensaje y llama a `ExecuteGameCommand`. Ese caso de uso
+toma el lock de la partida, busca el registro, consulta el `GameRules` del modo y ejecuta el comando. Si las reglas
+lanzan `DomainError`, el estado no cambia y el cliente recibe un `error`. Si pasan, se guarda un snapshot, se envían
+los `event` y una `view` a cada jugador, y se publican los eventos de integración en Kafka (best-effort).
+
+La composición de dependencias está en `infrastructure/config/container.py`. `start()` falla al arrancar si
+MongoDB o Kafka no responden (solo cuando están configurados).
+
+## Levantar con Docker
+
+Requiere Docker con Compose y la red compartida `mucard-net`. El compose del servicio define su propia
+infraestructura (Kafka, Kafka UI, MongoDB, Mongo Express) y usa `mucard-net` como red externa.
+
+```bash
+# 1. Una sola vez por máquina
+docker network create mucard-net
+
+# 2. Configuración: copiar la plantilla y completar los valores
+cp .env.example .env
+
+# 3. Levantar todo
+docker compose up -d --build
 ```
-fastapi
-uvicorn[standard]
-PyJWT[crypto]>=2.10
-prometheus-client
-pymongo>=4.13
-```
 
-## Cómo iniciar
+Puertos publicados solo en `127.0.0.1`:
 
-```powershell
-# 1. Entorno virtual e instalación (PowerShell)
+| Servicio | Dirección |
+|---|---|
+| Game Engine | `http://127.0.0.1:8000` (Swagger en `/docs`) |
+| Kafka (desde el host) | `127.0.0.1:29092` |
+| Kafka UI | `http://127.0.0.1:8085` |
+| MongoDB | `127.0.0.1:27017` |
+| Mongo Express | `http://127.0.0.1:8081` |
+
+Notas sobre el compose:
+
+- `.env` solo sirve para sustituir variables dentro de `docker-compose.yml`. No se inyecta como entorno del
+  contenedor (no hay `env_file`); las variables del contenedor están en el bloque `environment` del servicio
+  `game-engine`.
+- En el contenedor `PERSISTENCE=mongo`, `MESSAGING=kafka` y `JWKS_URL=http://identity:3001/.well-known/jwks.json`
+  están fijados en el compose. Para `JWKS_URL` hace falta que el servicio Identity esté en `mucard-net` con el
+  nombre `identity`.
+- `AUTH_MODE` vale `jwt` si no se define en `.env` (`${AUTH_MODE:-jwt}`). Para pruebas sin Identity hay que
+  poner `AUTH_MODE=dev` en `.env`.
+- `INTERNAL_API_KEY` no tiene valor por defecto en el compose. Si queda vacía, `POST /api/games` no exige clave.
+- El `game-engine` arranca solo cuando Mongo y Kafka están sanos, y tiene un healthcheck contra `/health`.
+- La imagen corre como usuario no root (`app`, uid 10001) y ejecuta `uvicorn src.main:app` en el puerto 8000.
+
+## Desarrollo local
+
+Desde la raíz del repositorio (los imports son relativos al paquete `src`):
+
+```bash
 python -m venv .venv
-.venv\Scripts\Activate.ps1
+source .venv/bin/activate        # en Windows: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# 2. Infraestructura (solo lo necesario para el Game Engine)
+# Infraestructura opcional (Mongo y Mongo Express)
 docker compose up -d mongo mongo-express
 
-# 3. Variables de entorno: copiar .env.example a .env y ajustar (ver tabla)
-
-# 4. Levantar el servicio
+# Servicio
 uvicorn src.main:app --reload --port 8000 --env-file .env
 ```
 
-- Swagger (solo endpoints HTTP): http://localhost:8000/docs
-- Mongo Express (ver partidas): http://localhost:8081 → base `mucard_game` → colección `games`
+Para probar sin Mongo ni Kafka ni Identity, basta con:
 
-### Variables de entorno
+```bash
+PERSISTENCE=memory MESSAGING=null AUTH_MODE=dev uvicorn src.main:app --reload --port 8000
+```
+
+Con `PERSISTENCE=memory` las partidas se pierden al reiniciar el proceso.
+
+Dependencias (`requirements.txt`): `fastapi`, `uvicorn[standard]`, `PyJWT[crypto]>=2.10`, `prometheus-client`,
+`pymongo>=4.13`, `aiokafka`.
+
+## Variables de entorno
+
+Valores por defecto de `src/infrastructure/config/settings.py`. No se documentan valores secretos: los ejemplos
+usan marcadores.
 
 | Variable | Valores | Por defecto | Descripción |
 |---|---|---|---|
-| `PERSISTENCE` | `memory` \| `mongo` | `memory` | `memory` pierde las partidas al reiniciar |
-| `MONGO_URI` | URI | `mongodb://localhost:27017` | Ej: `mongodb://mucard:mucard_dev@localhost:27017/?authSource=admin` |
-| `MONGO_DB` | texto | `mucard_game` | Base de datos |
-| `AUTH_MODE` | `dev` \| `jwt` | `dev` | `jwt` valida el JWT de Identity. `dev` acepta `dev:<playerId>[:<nickname>]` (NO usar en producción). Debe coincidir con `VITE_GAME_AUTH_MODE` del frontend |
-| `JWKS_URL` | URL | — | JWKS de Identity, p. ej. `http://localhost:3001/.well-known/jwks.json` (obligatorio con `jwt`) |
+| `PERSISTENCE` | `memory` \| `mongo` | `memory` | Cualquier valor distinto de `mongo` usa memoria, sin error |
+| `MONGO_URI` | URI de MongoDB | `mongodb://localhost:27017` | Ej.: `mongodb://<usuario>:<clave>@localhost:27017/?authSource=admin` |
+| `MONGO_DB` | texto | `mucard_game` | Base de datos. Las partidas van en la colección `games` |
+| `MESSAGING` | `null` \| `kafka` | `null` | Cualquier valor distinto de `kafka` descarta los eventos, sin error |
+| `KAFKA_BOOTSTRAP_SERVERS` | `host:puerto` | `localhost:29092` | Con `MESSAGING=kafka`, el servicio falla al arrancar si Kafka no responde |
+| `AUTH_MODE` | `dev` \| `jwt` | `dev` | Cualquier otro valor impide arrancar. Debe coincidir con el modo del frontend |
+| `JWKS_URL` | URL | vacío | JWKS de Identity. Obligatoria con `AUTH_MODE=jwt` |
 | `JWT_ISSUER` | texto | `mucard-identity` | Valor esperado del claim `iss` |
-| `JWT_AUDIENCE` | texto | `mucard-api` | Valor esperado del claim `aud` (vacío = no se valida) |
-| `INTERNAL_API_KEY` | texto | vacío | Si se define, `POST /api/games` exige el header `X-Internal-Key` |
+| `JWT_AUDIENCE` | texto | `mucard-api` | Valor esperado del claim `aud`. Vacío = no se valida `aud` |
+| `INTERNAL_API_KEY` | texto | vacío | Si tiene valor, `POST /api/games` exige el header `X-Internal-Key` con ese mismo valor |
 
-No suba `.env` al repositorio; suba un `.env.example` sin secretos.
+Variables que usa solo `docker-compose.yml` (sustitución desde `.env`):
+
+| Variable | Uso |
+|---|---|
+| `MONGO_USER`, `MONGO_PASSWORD` | Usuario y clave del Mongo del compose (y de Mongo Express) |
+| `MONGO_DB` | Base de datos (por defecto `mucard_game`) |
+| `AUTH_MODE` | Modo de autenticación del contenedor (por defecto `jwt`) |
+| `INTERNAL_API_KEY` | Clave compartida con el Lobby |
+
+`.env` está en `.gitignore` y no se versiona. Solo se versiona `.env.example`, que debe mantenerse sin secretos.
 
 ## API HTTP
 
-### `POST /api/games`
-Lo invoca el Lobby (no el cliente final). Crea e inicia la partida. Es idempotente: si el `gameId` ya existe, no la recrea.
+Todos los endpoints HTTP están documentados en Swagger (`/docs`) y en el esquema OpenAPI (`/openapi.json`).
 
-Header opcional: `X-Internal-Key: <INTERNAL_API_KEY>`
+| Método | Ruta | Tag | Descripción |
+|---|---|---|---|
+| `POST` | `/api/games` | Partidas | Crea e inicia una partida. Lo invoca el Lobby |
+| `GET` | `/health` | Sistema | `{"status":"ok"}` |
+| `GET` | `/metrics` | Sistema | Métricas en formato Prometheus |
+
+### `POST /api/games`
+
+Crea la partida, reparte las cartas y la deja en curso. Es **idempotente**: si el `gameId` ya existe, responde
+`201` y no modifica la partida (tampoco compara modo ni jugadores).
+
+Header opcional o obligatorio según configuración: `X-Internal-Key: <INTERNAL_API_KEY>`.
+
+Cuerpo:
 
 ```json
 {
@@ -104,81 +198,117 @@ Header opcional: `X-Internal-Key: <INTERNAL_API_KEY>`
 }
 ```
 
+- `gameId`: texto, lo asigna el Lobby.
+- `mode`: `SOLO`, `SIXSEVEN` o `STOP99`.
+- `players`: en orden de asiento; el primero abre la partida. Cada juego admite de **2 a 4** jugadores.
+- `playerId`: el `sub` del JWT del jugador (en desarrollo, el id de `dev:<playerId>`). No puede repetirse.
+- `username`: nombre visible en la mesa.
+
 Respuesta `201`:
+
 ```json
 {"gameId": "g1", "mode": "SOLO", "players": ["p1", "p2", "p3"]}
 ```
 
 | Código | Cuándo |
 |---|---|
-| 401 | Falta o es incorrecto `X-Internal-Key` |
-| 422 | JSON inválido, `mode` desconocido, `playerId` repetidos o cantidad de jugadores no permitida (2–4) |
-
-`mode`: `SOLO`, `SIXSEVEN` o `STOP99`. El orden de `players` es el orden de asiento; el primer jugador abre.
-
-### Otros
-| Endpoint | Descripción |
-|---|---|
-| `GET /health` | `{"status":"ok"}` |
-| `GET /metrics` | Métricas Prometheus |
+| `201` | Partida creada, o ya existía (idempotencia) |
+| `401` | Falta `X-Internal-Key` o no coincide con `INTERNAL_API_KEY` (solo si la clave está definida). Cuerpo: `{"detail": "Solo el Lobby puede crear partidas"}` |
+| `422` | `playerId` repetidos (`{"detail": "playerId repetidos"}`), cantidad de jugadores fuera de 2–4, o cuerpo mal formado / `mode` desconocido (formato de validación de FastAPI) |
 
 ## WebSocket
 
 ```
-ws://localhost:8000/ws/games/{gameId}?token=<token>
+ws://<host>:8000/ws/games/{gameId}?token=<token>
 ```
 
-- El `playerId` sale del token (`sub` en JWT). Debe ser uno de los `playerId` con los que se creó la partida.
-- **JWT de Identity** (`AUTH_MODE=jwt`): el mismo token que devuelve `POST /auth/login`. Se valida RS256 con la clave del JWKS (según `kid`), más `iss=mucard-identity`, `aud=mucard-api` y `exp`.
-  - `ws://localhost:8000/ws/games/g1?token=<JWT>`
-- **Token de desarrollo** (`AUTH_MODE=dev`): `dev:<playerId>[:<nickname>]`
-  - `ws://localhost:8000/ws/games/g1?token=dev:p1:Ana`
-  - `ws://localhost:8000/ws/games/g1?token=dev:p2:Diego`
-- Al conectar, el servidor envía la `view` actual del jugador.
-- Si el mismo jugador abre otra conexión, la anterior se cierra (4409). Al reconectar se avisa a los demás con `PLAYER_RECONNECTED`.
-- Una desconexión **no** es abandono (se emite `PLAYER_DISCONNECTED`); abandonar es `LEAVE_GAME`.
+Con el compose, el servicio solo escucha en `127.0.0.1:8000`. El acceso remoto entra por el frontend.
 
-### Cierres del WebSocket
+**Autenticación** (`AUTH_MODE`):
+
+- `jwt`: el token es el JWT de Identity (`POST /auth/login`). Se valida RS256 con la clave del JWKS según el
+  `kid` del header. Requiere `exp`, `sub` e `iss`; `iss` debe ser `JWT_ISSUER` y `aud` debe ser `JWT_AUDIENCE`
+  (si está definida). El `playerId` es el claim `sub`. El claim `nickname` no se usa dentro de la partida:
+  el nombre lo fija el Lobby en `POST /api/games`.
+- `dev`: el token es `dev:<playerId>` o `dev:<playerId>:<nickname>`. **Sin seguridad: cualquiera puede
+  suplantar a cualquier jugador. No usar en producción.** Si se envía un token `dev:` con `AUTH_MODE=jwt`,
+  se rechaza.
+
+Ejemplos (modo `dev`):
+
+```
+ws://localhost:8000/ws/games/g1?token=dev:p1:Ana
+ws://localhost:8000/ws/games/g1?token=dev:p2:Diego
+```
+
+**Flujo de conexión**
+
+1. El servidor acepta el WebSocket y valida el token y la pertenencia a la partida.
+2. Si falla, envía un `error` con `commandId: null` y cierra con el código de la tabla de cierres.
+3. Si todo está bien, envía la `view` actual del jugador.
+4. Si el jugador ya tenía otra conexión abierta, la anterior se cierra con `4409`.
+5. Si es una reconexión, se emite `PLAYER_RECONNECTED` a la partida. Una desconexión **no** es
+   abandono: se emite `PLAYER_DISCONNECTED` y la partida sigue. Para abandonar se envía `LEAVE_GAME`.
+
+**Cierres del WebSocket**
+
 | Código | Motivo |
 |---|---|
-| 4401 | Token ausente o inválido (`UNAUTHENTICATED`) |
-| 4403 | El jugador no pertenece a la partida (`NOT_IN_GAME`) |
-| 4404 | La partida no existe (`ROOM_NOT_FOUND`) |
-| 4409 | Reemplazada por una nueva conexión del mismo jugador |
-| 1000 | Cierre normal tras `LEAVE_GAME` |
-
-### Probar con Postman
-1. `POST http://localhost:8000/api/games` con el JSON de ejemplo.
-2. New → WebSocket. Una pestaña por jugador, con su URL y token. **Connect**.
-3. En cada pestaña: mensaje en formato JSON → **Send**.
+| `1000` | Cierre normal tras un `LEAVE_GAME` aceptado |
+| `4400` | Otro error al conectar |
+| `4401` | Token ausente o inválido (`UNAUTHENTICATED`) |
+| `4403` | El jugador no pertenece a la partida (`NOT_IN_GAME`) |
+| `4404` | La partida no existe (`ROOM_NOT_FOUND`) |
+| `4409` | Reemplazada por una nueva conexión del mismo jugador |
 
 ### Mensajes del cliente al servidor
 
-Comando:
+Todo mensaje es JSON de texto con `type` y `commandId`. `commandId` debe ser un string único por comando
+(se recomienda un UUID). Sin `type` válido, sin `commandId` o sin `action` en un comando, el servidor responde
+`MALFORMED_MESSAGE`.
+
+**Comando** (`type: "command"`):
+
 ```json
 {"type": "command", "commandId": "c-0001", "action": "DRAW_CARD", "payload": {}}
 ```
-`payload` es opcional si la acción no lleva campos. Campos de más o de tipo incorrecto dan `INVALID_PAYLOAD`.
 
-Chat (máx. 500 caracteres):
+`payload` es opcional. Campos de más, faltantes o de tipo incorrecto dan `INVALID_PAYLOAD`.
+
+**Chat** (`type: "chat"`). El texto no puede estar vacío ni tener más de 500 caracteres (se mide antes de quitar los
+espacios de los extremos). Si no cumple, responde `INVALID_PAYLOAD`:
+
 ```json
 {"type": "chat", "commandId": "c-0090", "text": "¡Buena jugada!"}
 ```
 
-Resincronizar (devuelve la `view` actual):
+**Resincronizar** (`action: "RESYNC"`): devuelve una `view` sin ejecutar nada. `lastSequence` es obligatorio y debe ser
+un entero (si no, `INVALID_PAYLOAD`). Si es mayor que la `sequence` actual de la partida, responde `INVALID_SEQUENCE`.
+
 ```json
 {"type": "command", "commandId": "c-0071", "action": "RESYNC", "payload": {"lastSequence": 58}}
 ```
 
-Reglas de `commandId`:
-- Debe ser único por comando (se recomienda un UUID).
-- Repetir el mismo `commandId` con el mismo contenido no se reejecuta (solo se reenvía la vista).
+**Abandonar** (`action: "LEAVE_GAME"`): permitido siempre, incluso para jugadores eliminados. Tras aceptarlo,
+el servidor cierra la conexión con `1000`.
+
+**Reglas de `commandId`**
+
+- Repetir el mismo `commandId` con el mismo contenido **no** vuelve a ejecutar el comando: solo se reenvía la `view`
+  (o no se reenvía nada, en el caso de chat).
 - Repetirlo con contenido distinto da `COMMAND_ID_REUSED`.
-- Límite: 20 mensajes cada 5 s por conexión (`RATE_LIMITED`).
+- Cada partida recuerda los últimos 200 `commandId` aproximadamente.
+- Límite: 20 mensajes cada 5 segundos por conexión. Si se supera, responde `RATE_LIMITED` y el mensaje no se
+  procesa.
 
 ### Mensajes del servidor al cliente
 
-**view** — estado público de la mesa + la mano privada del jugador que la recibe:
+Hay tres envelopes: `view`, `event` y `error`, más `chat`.
+
+**`view`**: estado público de la mesa y la mano privada del jugador que la recibe. Cada comando aceptado genera una
+`view` para cada jugador que no haya abandonado. `ackCommandId` solo tiene valor en la `view` del jugador que envió
+el comando; para los demás es `null`.
+
 ```json
 {
   "type": "view",
@@ -203,36 +333,50 @@ Reglas de `commandId`:
       "direction": 1,
       "topCard": {"cardId": "b3-1", "color": "blue", "type": "NUMBER", "value": 3},
       "currentColor": "blue",
-      "drawnThisTurn": false
+      "drawnThisTurn": false,
+      "soloExposed": null,
+      "soloPrecalled": false
     }
   }
 }
 ```
-(`hand` abreviada.) `ackCommandId` solo viene con valor para el jugador que envió el comando; para los demás es `null`.
-`table` cambia según el juego:
 
-- **Stop99:** `players`, `currentTurn`, `direction`, `total` (pila), `cardsToPlay` (cartas que el jugador actual aún debe jugar este turno).
-- **SixSeven:** `players` (con `score`, `roundPoints`, `roundStatus` y `cards` visibles de cada jugador), `currentTurn`, `round`, `targetPoints`, `deckCount`.
+(El ejemplo es de Solo y omite algunas cartas de la mano.) `table` depende del juego:
 
-`payload.mode` es el modo del jugador, que determina qué acciones puede hacer:
+- **Solo:** `players` (`playerId`, `username`, `handCount`, `status`), `currentTurn`, `direction`, `topCard`,
+  `currentColor`, `drawnThisTurn`, `soloExposed` (jugador con una carta sin haber cantado ¡SOLO!, o `null`) y
+  `soloPrecalled`.
+- **Stop99:** `players`, `currentTurn`, `direction`, `total` (la pila), `cardsToPlay` (cartas que el jugador
+  actual aún debe jugar en este turno: 1 o 2).
+- **SixSeven:** `players` (con `score`, `roundPoints`, `roundStatus` y `cards`, que son públicas), `currentTurn`,
+  `round`, `targetPoints`, `deckCount`.
+
+`payload.mode` es el modo del jugador que recibe la `view`:
 
 | Juego | Valores de `mode` |
 |---|---|
-| Solo | `IN_TURN`, `DRAWN` (ya robó), `SOLO_PENDING` (debe cantar ¡SOLO!), `WAITING`, `LEFT`, `FINISHED` |
+| Solo | `IN_TURN`, `DRAWN` (ya robó este turno), `WAITING`, `LEFT`, `FINISHED` |
 | SixSeven | `IN_TURN`, `WAITING`, `FROZEN`, `STOOD`, `BUSTED`, `LEFT`, `FINISHED` |
 | Stop99 | `IN_TURN`, `WAITING`, `ELIMINATED`, `LEFT`, `FINISHED` |
 
-**event**:
+`you.status` es `ACTIVE`, `ELIMINATED` o `LEFT`.
+
+**`event`**: hecho ocurrido en la partida. `sequence` crece con cada evento, con cada chat y con cada
+reconexión o desconexión, así que puede haber saltos en la numeración que ve un cliente.
+
 ```json
 {"type": "event", "sequence": 4, "name": "TURN_CHANGED", "payload": {"playerId": "p2"}}
 ```
 
-**error** (el estado no cambia):
+**`error`**: el comando fue rechazado y el estado no cambió. Solo lo recibe quien envió el comando.
+
 ```json
 {"type": "error", "commandId": "c-0001", "code": "NOT_YOUR_TURN", "message": "NOT_YOUR_TURN"}
 ```
 
-**chat**:
+**`chat`**: mensaje de chat de un jugador. Se envía a todas las conexiones de la partida, incluida la del remitente.
+No tiene `ackCommandId` ni `view`. Un jugador que abandonó no puede escribir (`NOT_IN_GAME`).
+
 ```json
 {"type": "chat", "sequence": 60, "from": {"playerId": "p2", "username": "Diego"},
  "text": "¡Buena jugada!", "ts": "2026-11-29T22:10:00Z"}
@@ -242,20 +386,27 @@ Reglas de `commandId`:
 
 Todas se envían como `{"type":"command","commandId":"<único>","action":"<ACCIÓN>","payload":{...}}`.
 
-### Comunes
+Comunes a los tres juegos:
+
 | Acción | Payload | Descripción |
 |---|---|---|
-| `LEAVE_GAME` | — | Abandonar. El servidor cierra la conexión |
+| `LEAVE_GAME` | — | Abandona la partida. Si era un jugador activo, se emite `PLAYER_LEFT` |
 | `RESYNC` | `{"lastSequence": n}` | Devuelve la `view` actual |
 
+Si la acción no existe en el protocolo responde `UNKNOWN_ACTION`. Si existe pero no aplica al juego de la
+partida, responde `ACTION_NOT_ALLOWED_IN_MODE`.
+
 ### Solo
+
+Mazo de 108 cartas. Cada jugador recibe 7. Gana quien se queda sin cartas primero. Modo de 2 a 4 jugadores.
+
 | Acción | Payload | Notas |
 |---|---|---|
-| `DRAW_CARD` | — | Roba una carta (una vez por turno). Si no es jugable, el turno pasa solo |
-| `PLAY_CARD` | `{"cardId": "..."}` | Debe coincidir en color, número o símbolo con la carta superior |
-| `PLAY_CARD` (comodín) | `{"cardId": "wild-1", "chosenColor": "blue"}` | `chosenColor` obligatorio en comodines y prohibido en el resto |
-| `PASS_TURN` | — | Solo tras robar. Si quedó 1 carta y no cantó ¡SOLO!, roba 2 de penalización |
-| `CALL_SOLO` | — | Cantar ¡SOLO! cuando queda 1 carta (cierra el turno) |
+| `DRAW_CARD` | — | Roba una carta (una vez por turno). Si la carta robada no es jugable, el turno pasa solo |
+| `PLAY_CARD` | `{"cardId": "..."}` | La carta debe coincidir en color, número o símbolo con la carta superior |
+| `PLAY_CARD` (comodín) | `{"cardId": "wild-1", "chosenColor": "blue"}` | `chosenColor` es obligatorio en comodines y no se admite en el resto. Valores: `red`, `blue`, `green`, `yellow` |
+| `PASS_TURN` | — | Pasa el turno. Solo se puede después de robar |
+| `CALL_SOLO` | — | Canta ¡SOLO! (ver flujo abajo) |
 
 ```json
 {"type":"command","commandId":"c-0010","action":"DRAW_CARD"}
@@ -264,18 +415,40 @@ Todas se envían como `{"type":"command","commandId":"<único>","action":"<ACCI�
 {"type":"command","commandId":"c-0013","action":"PASS_TURN"}
 {"type":"command","commandId":"c-0014","action":"CALL_SOLO"}
 ```
-Flujo: tras robar una carta jugable solo puede jugar esa o pasar. Al jugar y quedar con 1 carta, el turno espera a
-que el jugador envíe `CALL_SOLO` (o `PASS_TURN`, con penalización). Quien juega su última carta gana de inmediato.
+
+Reglas:
+
+- Tras robar una carta jugable, solo se puede jugar esa carta o pasar.
+- Las cartas `SKIP` y `DRAW_TWO` / `WILD_DRAW_FOUR` hacen que el siguiente jugador pierda el turno (y, en +2 y +4,
+  robe 2 o 4 cartas). `REVERSE` cambia el sentido.
+- **¡SOLO!:**
+  - *Cantar a tiempo*: en tu turno, con 2 cartas en mano, `CALL_SOLO` marca el canto anticipado. Se emite `SOLO`
+    con `"early": true`. Con el canto anticipado no hay penalización posterior.
+  - *Quedarse con 1 carta sin cantar*: al jugar la penúltima carta, el turno pasa normalmente y el jugador queda
+    expuesto (`soloExposed`) hasta la siguiente acción de juego de cualquiera (robar, jugar o pasar).
+    Durante ese lapso:
+    - El propio jugador puede enviar `CALL_SOLO` para salvarse (evento `SOLO`, sin `early`).
+    - Cualquier otro jugador puede enviar `CALL_SOLO` para pillarlo: el atrapado roba 2 cartas y se emite
+      `SOLO_CAUGHT`.
+  - Si no aplica ninguno de los casos, responde `SOLO_NOT_APPLICABLE`.
+- `PASS_TURN` no tiene penalización. La penalización solo ocurre cuando otro jugador pilla el ¡SOLO!.
+- Quien juega su última carta gana de inmediato.
 
 ### SixSeven
+
+Cada jugador tiene un turno por ronda: roba cartas una a una y decide cuándo plantarse. Modo de 2 a 4 jugadores.
+Gana quien llega a **200 puntos** al cerrar una ronda, si no hay empate en la cima; si hay empate, se juega otra ronda.
+
 | Acción | Payload | Notas |
 |---|---|---|
-| `DRAW_CARD` | — | Roba una carta; puede repetirse en el mismo turno |
-| `STAND` | — | Plantarse: suma los puntos del turno y pasa el turno |
+| `DRAW_CARD` | — | Roba una carta. Puede repetirse en el turno |
+| `STAND` | — | Se planta: suma los puntos del turno y pasa el turno |
 | `USE_FREEZE` | `{"targetPlayerId": "Diego"}` | Congela a un jugador que aún no ha jugado esta ronda (no a sí mismo). No termina el turno |
-| `USE_MINUS` | `{"targetPlayerId": "Luis"}` | Termina el turno sin sumar puntos; resta el puntaje calculado al objetivo (puede ser él mismo) |
+| `USE_MINUS` | `{"targetPlayerId": "Luis"}` | Termina el turno sin sumar puntos y resta el puntaje de la mano al objetivo, que puede ser uno mismo. El puntaje no baja de 0 |
 
-`targetPlayerId` acepta el **nickname** (o el `playerId`). Second Chance se usa automáticamente al sacar una repetida.
+`targetPlayerId` acepta el `playerId` o el **nickname** (`username`). Si no coincide con ningún jugador activo,
+responde `INVALID_TARGET`.
+
 ```json
 {"type":"command","commandId":"c-0020","action":"DRAW_CARD"}
 {"type":"command","commandId":"c-0021","action":"STAND"}
@@ -283,10 +456,25 @@ que el jugador envíe `CALL_SOLO` (o `PASS_TURN`, con penalización). Quien jueg
 {"type":"command","commandId":"c-0023","action":"USE_MINUS","payload":{"targetPlayerId":"Luis"}}
 ```
 
+Reglas:
+
+- Sacar un número que ya está en la mano es **repetida**: el jugador queda con 0 puntos en la ronda y sale de
+  ella. Si tiene una carta `SECOND_CHANCE` que no se haya usado en el turno, se usa automáticamente y la repetida
+  se descarta.
+- Puntaje del turno: suma de números y de `+n`, multiplicado por cada `×n` de la mano.
+- Al cerrar la ronda, quien más puntos sumó en ella recibe 20 puntos de bono (si nadie sumó puntos, no hay bono).
+- Con 7 números distintos en la mano, el jugador suma 15 puntos de bono y la ronda termina de inmediato
+  (sin el bono de 20 de cierre de ronda).
+- Si el mazo se agota, el jugador se planta a la fuerza.
+
 ### Stop99
+
+Pila total: quien la lleva por encima de 99 queda eliminado. Cada jugador tiene 4 cartas y las repone al terminar su
+turno. Modo de 2 a 4 jugadores.
+
 | Acción | Payload | Notas |
 |---|---|---|
-| `PLAY_CARD` | `{"cardId": "..."}` | Única acción de juego. Los comodines (reversa, -n, Bota 2) también se juegan así |
+| `PLAY_CARD` | `{"cardId": "..."}` | Es la única acción de juego. Todas las cartas (números, `-n`, reversa, Bota 2) se juegan así |
 
 ```json
 {"type":"command","commandId":"c-0030","action":"PLAY_CARD","payload":{"cardId":"n7-1"}}
@@ -294,100 +482,75 @@ que el jugador envíe `CALL_SOLO` (o `PASS_TURN`, con penalización). Quien jueg
 {"type":"command","commandId":"c-0032","action":"PLAY_CARD","payload":{"cardId":"minus-5"}}
 {"type":"command","commandId":"c-0033","action":"PLAY_CARD","payload":{"cardId":"bota2-1"}}
 ```
-Las cartas `stop99-*` no se pueden jugar (`STOP99_CARD_NOT_PLAYABLE`); el descarte masivo es automático.
-Si el jugador debe jugar dos cartas (`cardsToPlay: 2`), envía dos `PLAY_CARD` seguidos.
 
-## Eventos principales
+Reglas:
 
-| Evento | Juego | Payload |
-|---|---|---|
-| `GAME_STARTED`, `TURN_CHANGED`, `PLAYER_LEFT`, `LEFT_GAME`*, `ELIMINATED`, `GAME_OVER` | Todos | ver protocolo |
-| `PLAYER_DISCONNECTED`, `PLAYER_RECONNECTED` | Todos | `{"playerId"}` |
-| `CARD_DRAWN` | Solo, SixSeven | `{"playerId"}` |
-| `CARD_PLAYED` | Solo, Stop99 | `{"playerId", "card"}` |
-| `TURN_SKIPPED`, `DIRECTION_CHANGED`, `COLOR_CHANGED`, `SOLO` | Solo | |
-| `DIRECTION_CHANGED`, `STOP99_DISCARD`, `DOUBLE_PLAY_PENDING` | Stop99 | |
-| `PLAYER_STOOD`, `FROZEN`, `MINUS_USED`, `SECOND_CHANCE_USED`, `PLAYER_BUSTED`, `SEVEN_UNIQUE`, `ROUND_STARTED`, `ROUND_ENDED` | SixSeven | |
+- Los números suman a la pila; `-n` la resta (sin bajar de 0); la reversa cambia el sentido.
+- Si la pila supera 99, quien jugó queda **eliminado** (`OVER_99`) y la carta no suma.
+- La Bota 2 obliga al siguiente jugador a jugar **dos** cartas (`DOUBLE_PLAY_PENDING`, `cardsToPlay: 2`). Envía dos
+  `PLAY_CARD` seguidos. Si no tiene dos cartas jugables, queda eliminado (`CANNOT_PLAY_TWO`).
+- Las cartas `stop99-*` no se pueden jugar (`STOP99_CARD_NOT_PLAYABLE`). Si un jugador tiene solo esas cartas,
+  se descartan y roba 4 nuevas automáticamente (`STOP99_DISCARD`).
+- Gana el último jugador que queda en la partida.
 
-\* `LEFT_GAME` solo se envía al jugador que abandona.
+## Eventos WebSocket
 
-## Tabla de cardId
+Los eventos viajan como `{"type":"event","sequence":n,"name":"<NOMBRE>","payload":{...}}`. Salvo que se indique,
+se envían a todos los jugadores de la partida.
 
-Cada `cardId` es único por carta física dentro de una partida. Los `type` aparecen en la `view`.
+| Evento | Payload | Juegos | Cuándo |
+|---|---|---|---|
+| `TURN_CHANGED` | `{"playerId"}` | Todos | Empieza el turno del jugador |
+| `PLAYER_LEFT` | `{"playerId"}` | Todos | Un jugador **activo** abandonó |
+| `LEFT_GAME` | `{}` | Todos | Solo al jugador que abandona |
+| `PLAYER_DISCONNECTED` / `PLAYER_RECONNECTED` | `{"playerId"}` | Todos | Desconexión o reconexión de un jugador |
+| `GAME_OVER` | `{"winnerId", "results": [{"playerId", "position"}]}` | Todos | Termina la partida. `results` va de 1.º a último |
+| `GAME_STARTED` | `{"players": [playerId, ...]}` | Todos | Al crear la partida. Se guarda en el historial y va a Kafka, pero no se envía por WebSocket porque al crearse aún no hay conexiones |
+| `CARD_DRAWN` | `{"playerId"}` | Solo, SixSeven | Un jugador robó. También cuando recibe cartas forzadas (+2, +4 o penalización de ¡SOLO!). No revela la carta |
+| `CARD_PLAYED` | `{"playerId", "card"}` | Solo, Stop99 | Se jugó una carta |
+| `COLOR_CHANGED` | `{"playerId", "color"}` | Solo | Se jugó un comodín |
+| `DIRECTION_CHANGED` | `{"direction"}` | Solo, Stop99 | Cambió el sentido (`1` o `-1`) |
+| `TURN_SKIPPED` | `{"playerId"}` | Solo, SixSeven | Un jugador pierde su turno (Solo: skip, +2, +4; SixSeven: congelado) |
+| `SOLO` | `{"playerId"}` y `"early": true` si fue canto anticipado | Solo | Un jugador cantó ¡SOLO! (salvación o canto anticipado) |
+| `SOLO_CAUGHT` | `{"playerId", "caughtBy"}` | Solo | Un jugador fue pillado sin cantar ¡SOLO! |
+| `ELIMINATED` | `{"playerId", "reason"}` | Stop99 | Un jugador quedó eliminado: `OVER_99` o `CANNOT_PLAY_TWO` |
+| `STOP99_DISCARD` | `{"playerId"}` | Stop99 | Descarte automático de una mano que solo tenía cartas `stop99-*` |
+| `DOUBLE_PLAY_PENDING` | `{"targetPlayerId", "cardsToPlay": 2}` | Stop99 | El siguiente jugador debe jugar dos cartas |
+| `ROUND_STARTED` | `{"round"}` | SixSeven | Empieza una ronda |
+| `ROUND_ENDED` | `{"round", "scores": {playerId: puntaje}, "bonusTo": [playerId]}` | SixSeven | Termina una ronda |
+| `PLAYER_STOOD` | `{"playerId"}` | SixSeven | Un jugador se plantó |
+| `FROZEN` | `{"playerId", "byPlayerId"}` | SixSeven | Un jugador fue congelado |
+| `MINUS_USED` | `{"byPlayerId", "targetPlayerId"}` | SixSeven | Se usó una carta Resta |
+| `SECOND_CHANCE_USED` | `{"playerId"}` | SixSeven | Se usó una Second Chance para salvar una repetida |
+| `PLAYER_BUSTED` | `{"playerId", "card"}` | SixSeven | Un jugador sacó una repetida y queda fuera de la ronda |
+| `SEVEN_UNIQUE` | `{"playerId"}` | SixSeven | Un jugador reunió 7 números distintos |
 
-### Solo (108 cartas)
-`c` = color: `r` red, `b` blue, `g` green, `y` yellow.
+Los puntajes finales no aparecen en el `GAME_OVER` del WebSocket, que solo trae el ganador y las posiciones. Esos
+puntajes van en el evento `GameFinished` de Kafka.
 
-| Carta | Patrón de `cardId` | Ejemplos | Cant. | `type` |
-|---|---|---|---|---|
-| Número 0 | `{c}0-1` | `r0-1`, `b0-1` | 4 | `NUMBER` |
-| Números 1-9 | `{c}{n}-{k}` (k = 1 o 2) | `r7-1`, `r7-2`, `g9-2` | 72 | `NUMBER` |
-| Cambio de sentido | `{c}-rev-{k}` | `b-rev-1` | 8 | `REVERSE` |
-| Salto de turno | `{c}-skip-{k}` | `y-skip-2` | 8 | `SKIP` |
-| +2 | `{c}-draw2-{k}` | `g-draw2-1` | 8 | `DRAW_TWO` |
-| Comodín cambio de color | `wild-{k}` (k = 1..4) | `wild-1` | 4 | `WILD` |
-| +4 cambio de color | `wild4-{k}` (k = 1..4) | `wild4-3` | 4 | `WILD_DRAW_FOUR` |
+## Eventos Kafka
 
-### SixSeven (127 cartas)
-Estas cartas no se juegan por `cardId` (no hay `PLAY_CARD`); los ids aparecen en la `view`.
+El Game Engine **publica** eventos de integración con hechos públicos de las partidas, para que otros servicios
+(Lobby, estadísticas, auditoría) reaccionen sin hablar con el motor. El motor **no consume** nada de Kafka: las
+partidas se crean por `POST /api/games`.
 
-| Carta | Patrón de `cardId` | Ejemplos | Cant. | `type` |
-|---|---|---|---|---|
-| Número n (0-12) | `n{n}-{k}` (k = 1..máx(1, n)) | `n0-1`, `n2-2`, `n12-12` | 79 | `NUMBER` (`value` = n) |
-| Second Chance | `sc-{g}` (g = 1..4) | `sc-1` | 4 | `SECOND_CHANCE` |
-| Freeze | `freeze-{g}` | `freeze-2` | 4 | `FREEZE` |
-| Resta (-) | `minus-{g}` | `minus-1` | 4 | `MINUS` |
-| +n (n = 1..5) | `plus{n}-{g}` | `plus3-2` | 20 | `PLUS_N` (`value` = n) |
-| ×n (n = 2..5) | `x{n}-{g}` | `x2-1` | 16 | `TIMES_N` (`value` = n) |
-
-El número n aparece n veces (el 0 y el 1, una vez).
-
-### Stop99 (63 cartas)
-
-| Carta | Patrón de `cardId` | Ejemplos | Cant. | `type` |
-|---|---|---|---|---|
-| Número 0-10 | `n{n}-{k}` (k = 1..4) | `n7-1`, `n10-4` | 44 | `NUMBER` (`value` = n) |
-| Reversa | `reverse-{k}` (k = 1..2) | `reverse-1` | 2 | `REVERSE` |
-| Bota 2 | `bota2-{k}` (k = 1..2) | `bota2-2` | 2 | `DOUBLE_PLAY` |
-| -n (n = 1..9) | `minus-{n}` | `minus-5` | 9 | `SUBTRACT` (`value` = n) |
-| Stop99 (relleno) | `stop99-{k}` (k = 1..6) | `stop99-1` | 6 | `STOP99` |
-
-## Códigos de error principales
-
-Respuesta `error` con `code`. Catálogo completo en el documento del protocolo.
-
-| Grupo | Códigos |
-|---|---|
-| Generales | `MALFORMED_MESSAGE`, `UNKNOWN_ACTION`, `INVALID_PAYLOAD`, `UNAUTHENTICATED`, `ROOM_NOT_FOUND`, `NOT_IN_GAME`, `GAME_FINISHED`, `PLAYER_ELIMINATED`, `NOT_YOUR_TURN`, `ACTION_NOT_ALLOWED_IN_MODE`, `CARD_NOT_IN_HAND`, `INVALID_TARGET`, `COMMAND_ID_REUSED`, `INVALID_SEQUENCE`, `RATE_LIMITED`, `INTERNAL_ERROR` |
-| Solo | `CARD_NOT_PLAYABLE`, `COLOR_REQUIRED`, `COLOR_NOT_ALLOWED`, `INVALID_COLOR`, `ALREADY_DRAWN`, `MUST_DRAW_BEFORE_PASS`, `ONLY_DRAWN_CARD_PLAYABLE`, `SOLO_NOT_APPLICABLE` |
-| SixSeven | `PLAYER_ALREADY_STOOD`, `PLAYER_FROZEN`, `NO_FREEZE_AVAILABLE`, `NO_MINUS_AVAILABLE`, `TARGET_NOT_ELIGIBLE` |
-| Stop99 | `STOP99_CARD_NOT_PLAYABLE` |
-
-## Kafka (eventos de integración)
-
-El Game Engine publica en Kafka **hechos importantes ya ocurridos** en las partidas, para que otros servicios
-(Lobby, estadísticas, auditoría) reaccionen sin hablar directamente con el motor. Es comunicación **de salida**:
-el Engine no consume nada de Kafka (las partidas se crean por `POST /api/games`).
-
-Los eventos de Kafka son un resumen **público**: nunca incluyen manos, vistas, chat ni conexiones.
-Lo que ven los jugadores en tiempo real viaja por WebSocket, no por Kafka.
+Solo se publican cuando `MESSAGING=kafka`. Nunca incluyen manos, vistas, chat ni conexiones.
 
 ### Topics
 
 | Topic | Eventos | Uso |
 |---|---|---|
-| `mucard.game.lifecycle` | `GameStarted`, `PlayerAbandoned`, `PlayerEliminated`, `GameFinished` | Lobby / estadísticas (pocos mensajes por partida) |
-| `mucard.game.activity` | `CardPlayed`, `TurnAdvanced` | Auditoría y analítica (alto volumen: uno por carta y por turno) |
+| `mucard.game.lifecycle` | `GameStarted`, `PlayerAbandoned`, `PlayerEliminated`, `GameFinished` | Pocos mensajes por partida |
+| `mucard.game.activity` | `CardPlayed`, `TurnAdvanced` | Alto volumen: auditoría y analítica |
 
-- **Clave del mensaje:** `gameId`. Todos los eventos de una partida van a la misma partición y llegan **en orden** a quien los consuma.
-- **Valor:** JSON UTF-8 (envelope descrito abajo).
-- **Header:** `eventType` (ej. `GameFinished`), para filtrar sin deserializar el valor.
-- **Particiones:** 3 por topic, replicación 1 (un solo broker en desarrollo).
-- No hay orden garantizado **entre** los dos topics, solo dentro de cada uno.
+- **Clave del mensaje:** `gameId`. Los eventos de una partida van a la misma partición y llegan en orden dentro de cada topic.
+- **Valor:** JSON UTF-8 con el envelope de abajo.
+- **Header:** `eventType` con el nombre del evento, para filtrar sin deserializar.
+- No hay orden garantizado **entre** los dos topics.
+- El servicio no crea topics. El compose de desarrollo tiene `KAFKA_AUTO_CREATE_TOPICS_ENABLE=true`, así que
+  se crean al primer mensaje con la configuración por defecto del broker.
 
 ### Envelope
-
-Todos los eventos comparten esta estructura:
 
 ```json
 {
@@ -398,79 +561,39 @@ Todos los eventos comparten esta estructura:
   "mode": "SOLO",
   "sequence": 12,
   "occurredAt": "2026-11-29T22:10:00.123Z",
-  "payload": { }
+  "payload": {}
 }
 ```
 
-| Campo | Tipo | Descripción |
-|---|---|---|
-| `eventId` | string | `{gameId}:{sequence}`. Único y determinista: **úselo para deduplicar** |
-| `type` | string | Nombre del evento (tabla de abajo) |
-| `version` | int | Versión del esquema del evento (hoy `1`) |
-| `gameId` | string | Id de la partida (el mismo que envía el Lobby en `POST /api/games`) |
-| `mode` | string | `SOLO`, `SIXSEVEN` o `STOP99` |
-| `sequence` | int | Contador de la partida (el mismo que ven los clientes por WebSocket). Crece, pero puede tener saltos |
-| `occurredAt` | string | ISO-8601 en UTC. Todos los eventos generados por un mismo comando comparten el valor |
-| `payload` | object | Contenido específico del evento |
+| Campo | Descripción |
+|---|---|
+| `eventId` | `{gameId}:{sequence}`. Único y determinista: **úsalo para deduplicar** |
+| `type` | Nombre del evento (tabla de abajo) |
+| `version` | Versión del esquema. Hoy `1` |
+| `gameId`, `mode` | Partida y juego (`SOLO`, `SIXSEVEN` o `STOP99`) |
+| `sequence` | Contador de la partida (el mismo que ven los clientes por WebSocket). Puede tener saltos |
+| `occurredAt` | ISO-8601 UTC con milisegundos. Todos los eventos de un mismo comando comparten el valor |
+| `payload` | Contenido específico del evento |
 
-### Catálogo de eventos
+### Catálogo
 
-| Evento | Topic | Cuándo se emite | Juegos |
-|---|---|---|---|
-| `GameStarted` | lifecycle | Al crear la partida (`POST /api/games`), **no** cuando se conectan los jugadores | Todos |
-| `PlayerAbandoned` | lifecycle | Un jugador **activo** manda `LEAVE_GAME` (los eliminados que se van no lo generan) | Todos |
-| `PlayerEliminated` | lifecycle | Un jugador queda eliminado | Stop99 |
-| `GameFinished` | lifecycle | Termina la partida | Todos |
-| `CardPlayed` | activity | Se juega una carta | Solo, Stop99 |
-| `TurnAdvanced` | activity | Empieza el turno de un jugador | Todos |
+| Evento | Topic | Cuándo se emite | Juegos | Payload |
+|---|---|---|---|---|
+| `GameStarted` | lifecycle | Al crear la partida con `POST /api/games` (no al conectarse) | Todos | `{"players": [{"playerId", "username"}]}` en orden de asiento |
+| `PlayerAbandoned` | lifecycle | Un jugador **activo** envía `LEAVE_GAME` | Todos | `{"playerId"}` |
+| `PlayerEliminated` | lifecycle | Un jugador queda eliminado | Stop99 | `{"playerId", "reason"}` con `reason` = `OVER_99` o `CANNOT_PLAY_TWO` |
+| `GameFinished` | lifecycle | Termina la partida | Todos | `{"winnerId", "endReason", "results": [{"playerId", "position", "score"}]}` |
+| `CardPlayed` | activity | Se juega una carta | Solo, Stop99 | `{"playerId", "card"}` |
+| `TurnAdvanced` | activity | Empieza el turno de un jugador | Todos | `{"playerId"}` |
 
-#### `GameStarted`
-`players` va en orden de asiento.
-```json
-{"players": [{"playerId": "uuid-1", "username": "Ana"}, {"playerId": "uuid-2", "username": "Diego"}]}
-```
+- `GameFinished.endReason`: `ABANDONMENT` si el mismo comando incluyó un abandono que terminó la partida; si no, `NORMAL`.
+- `GameFinished.results` incluye a todos los jugadores ordenados por `position` (1 = primero), también a quienes
+  abandonaron o fueron eliminados.
+- `GameFinished.results[].score`: el puntaje final **solo en SixSeven**. En Solo y Stop99 es `null`.
+- `card` tiene la forma de la carta de la `view` (`cardId`, `color`, `type` y `value` si la carta lo tiene).
 
-#### `PlayerAbandoned`
-```json
-{"playerId": "uuid-2"}
-```
+Ejemplo (`mucard.game.lifecycle`, clave `g1`):
 
-#### `PlayerEliminated`
-`reason`: `OVER_99` (se pasó de 99) o `CANNOT_PLAY_TWO` (debía jugar dos cartas y no pudo).
-```json
-{"playerId": "uuid-3", "reason": "OVER_99"}
-```
-
-#### `GameFinished`
-- `winnerId`: ganador (posición 1).
-- `endReason`: `NORMAL` (terminó por las reglas del juego) o `ABANDONMENT` (terminó porque los demás abandonaron).
-- `results`: todos los jugadores ordenados por `position` (1 = primero). Incluye a quienes abandonaron o fueron eliminados, al final.
-- `score`: puntaje final, **solo en SixSeven**; en Solo y Stop99 es `null`.
-
-```json
-{
-  "winnerId": "uuid-1",
-  "endReason": "NORMAL",
-  "results": [
-    {"playerId": "uuid-1", "position": 1, "score": 214},
-    {"playerId": "uuid-2", "position": 2, "score": 187}
-  ]
-}
-```
-
-#### `CardPlayed`
-`color` puede ser `null` (comodines y cartas de Stop99); `value` solo aparece en cartas con valor numérico.
-```json
-{"playerId": "uuid-1", "card": {"cardId": "r7-1", "color": "red", "type": "NUMBER", "value": 7}}
-```
-
-#### `TurnAdvanced`
-`playerId` es el jugador al que le toca ahora.
-```json
-{"playerId": "uuid-2"}
-```
-
-Ejemplo de mensaje completo (`mucard.game.lifecycle`, clave `g1`):
 ```json
 {
   "eventId": "g1:57", "type": "GameFinished", "version": 1, "gameId": "g1", "mode": "SIXSEVEN",
@@ -485,53 +608,87 @@ Ejemplo de mensaje completo (`mucard.game.lifecycle`, clave `g1`):
 }
 ```
 
-### Garantías y cómo consumir
+### Garantías y cómo consumirlos
 
-- **At-least-once:** un evento puede llegar más de una vez. **Deduplique por `eventId`.**
-- **Orden:** garantizado por partida dentro de cada topic (por la clave `gameId`).
-- **Best-effort:** si Kafka no responde, la partida sigue y esos eventos se pierden (queda un error en el log del Engine). No hay outbox todavía.
-- **Compatibilidad:** se pueden agregar campos nuevos sin cambiar `version`, así que **ignore los campos y los `type` que no conozca**. Un cambio incompatible subirá `version`.
-- **Consumer group:** use uno propio por servicio (ej. `lobby-stats`) y confirme el offset **después** de procesar el evento. Con `auto.offset.reset=earliest` leerá el historial al empezar.
-- **Dirección del broker:** desde su máquina `localhost:29092`; desde otro contenedor o desde Kind `kafka:9092`.
+- **Al menos una vez:** un evento puede llegar más de una vez. Deduplica por `eventId`.
+- **Orden:** garantizado por partida dentro de cada topic.
+- **Best-effort:** si Kafka no responde (tiempo de espera de 2 s por evento), la partida sigue. Los eventos de ese
+  lote no se publican y el error queda en el log. No hay outbox, así que esos eventos se pierden.
+- **Compatibilidad:** se pueden agregar campos sin cambiar `version`. Ignora los campos y los `type` que no conozcas.
+  Un cambio incompatible subirá `version`.
+- **Dirección del broker:** desde el host `localhost:29092`; desde otro contenedor de `mucard-net`, `kafka:9092`.
 
-Ejemplo de consumidor (Python, `pip install aiokafka`):
-```python
-import asyncio, json
-from aiokafka import AIOKafkaConsumer
+Para ver los mensajes sin código: Kafka UI en `http://127.0.0.1:8085`, o:
 
-async def main():
-    consumer = AIOKafkaConsumer(
-        "mucard.game.lifecycle", bootstrap_servers="localhost:29092",
-        group_id="lobby-stats", enable_auto_commit=False, auto_offset_reset="earliest")
-    await consumer.start()
-    try:
-        async for msg in consumer:
-            event = json.loads(msg.value)
-            print(event["type"], event["gameId"], event["payload"])   # aquí: deduplicar por eventId y procesar
-            await consumer.commit()
-    finally:
-        await consumer.stop()
-
-asyncio.run(main())
+```bash
+docker exec mucard-kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic mucard.game.lifecycle --from-beginning
 ```
 
-Para ver los mensajes sin escribir código: Kafka UI en http://localhost:8085 → Topics, o
+## Documentación Swagger, métricas y monitoreo
+
+- **Swagger UI:** `http://127.0.0.1:8000/docs` (o `http://localhost:8000/docs` en desarrollo).
+- **OpenAPI JSON:** `/openapi.json`.
+- **Métricas:** `GET /metrics`, en formato Prometheus. El servicio **no define métricas propias**: expone las
+  del proceso y del runtime de Python (`process_*`, `python_*`) de `prometheus-client`.
+- **Monitoreo:** la carpeta `monitoring/` contiene su propio compose con Prometheus y Grafana. Requiere que
+  `mucard-net` exista y que los servicios estén en esa red con sus nombres de Docker.
+
+Prometheus (`monitoring/prometheus/prometheus.yml`) raspa cada 15 s:
+
+| Job | Destino | Servicio |
+|---|---|---|
+| `game-engine` | `game-engine:8000/metrics` | Este servicio |
+| `identity` | `identity:3001/metrics` | Identity |
+| `lobby` | `sala-service:8082/metrics` | Lobby |
+
+Arranque del stack:
+
+```bash
+cd monitoring
+cp .env.example .env        # definir GRAFANA_ADMIN_PASSWORD (obligatoria; el compose falla si falta)
+docker compose up -d
 ```
-docker exec mucard-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic mucard.game.lifecycle --from-beginning
-```
 
-### Configuración y arranque
+| Servicio | Dirección | Notas |
+|---|---|---|
+| Prometheus | `http://127.0.0.1:9090` | Retención de 15 días |
+| Grafana | `http://127.0.0.1:3000` | Usuario `admin`; clave en `GRAFANA_ADMIN_PASSWORD`. Sin registro público |
 
-Variables del Game Engine:
+Grafana se provisiona con la fuente de datos Prometheus (por defecto) y el dashboard **muCARD - Visión general**,
+en la carpeta `muCARD`. Ese dashboard usa `up` y `process_resident_memory_bytes` (de todos los servicios), más
+métricas de Identity (`auth_*`) y del Lobby (`http_server_requests_seconds_count`). Este servicio solo aporta
+`up` y la memoria residente.
 
-| Variable | Valores | Por defecto | Descripción |
-|---|---|---|---|
-| `MESSAGING` | `null` \| `kafka` | `null` | `kafka` publica los eventos; `null` los descarta |
-| `KAFKA_BOOTSTRAP_SERVERS` | `host:puerto` | `localhost:29092` | Con `MESSAGING=kafka`, el Engine falla al arrancar si no hay conexión |
+## Pruebas manuales
 
-Levantar Kafka y crear los topics (los topics se crean **una vez por cada Kafka**; no viajan con el repositorio):
-```
-docker compose up -d kafka kafka-ui
+En la raíz del repositorio hay dos scripts sin dependencias (requieren Node 18+; para la conexión WebSocket
+del primero, Node 22+). Necesitan Identity en marcha:
 
-docker exec mucard-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic mucard.game.lifecycle --partitions 3 --replication-factor 1
-docker exec mucard-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server
+- `smoke-test.mjs`: registra dos usuarios en Identity, crea una partida en el Game Engine y muestra el primer
+  mensaje del WebSocket del jugador 1. Uso: `node smoke-test.mjs [SOLO|SIXSEVEN|STOP99]`. Variables opcionales:
+  `IDENTITY_URL`, `GAME_URL`, `INTERNAL_API_KEY`.
+- `lobby-test.mjs`: flujo completo de una sala en el Lobby (crear, unirse, iniciar) y después crea la partida en el
+  Game Engine con el id de la sala. Variables opcionales: `IDENTITY_URL`, `LOBBY_URL`, `GAME_URL`,
+  `INTERNAL_API_KEY`, `SKIP_GAME`.
+
+Para jugar a mano se puede usar cualquier cliente WebSocket (por ejemplo Postman, o `wscat`) con las URLs
+y los mensajes de este README.
+
+## Limitaciones conocidas
+
+- **Un solo proceso por partida.** El lock de cada partida (`GameLocks`) y las conexiones WebSocket viven en
+  memoria del proceso. Con varias réplicas no hay garantía de consistencia. Hoy el compose corre una sola instancia.
+- **Persistencia en memoria** (`PERSISTENCE=memory`, por defecto en código): al reiniciar se pierden las partidas.
+- **Valores no reconocidos:** `PERSISTENCE` y `MESSAGING` ignoran cualquier valor distinto de `mongo` y `kafka`,
+  respectivamente, y usan memoria o `null` sin avisar.
+- **`AUTH_MODE=dev` no tiene seguridad.** Y con `INTERNAL_API_KEY` vacía, `POST /api/games` no exige clave.
+- **Kafka es best-effort, sin outbox.** Un fallo de Kafka puede dejar eventos sin publicar (quedan en el log).
+- **`POST /api/games` es idempotente solo por `gameId`.** Si la partida ya existe, no compara modo ni jugadores.
+- **Solo:** la regla `DRAW_FOUR_NOT_ALLOWED` existe, pero la restricción del +4 está desactivada
+  (`RESTRICT_DRAW_FOUR = False`), así que hoy nunca se emite.
+- **`GAME_NOT_STARTED`** no ocurre en la práctica: la partida se inicia en el mismo comando que la crea.
+- **Integración con el Lobby pendiente:** según el comentario de `lobby-test.mjs`, el Lobby todavía no llama a
+  `POST /api/games` al iniciar una sala; hoy lo hace ese script.
+- **WebSocket fuera de OpenAPI:** Swagger no documenta el canal en tiempo real; el protocolo está solo en este README.
+- `game-engine.yaml` contiene manifiestos de Kubernetes (ConfigMap, Deployment y Service). No los cubre esta guía.
