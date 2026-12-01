@@ -30,6 +30,7 @@ class EventName:
     DIRECTION_CHANGED = "DIRECTION_CHANGED"
     COLOR_CHANGED = "COLOR_CHANGED"
     SOLO = "SOLO"
+    SOLO_CAUGHT = "SOLO_CAUGHT"
     STOP99_DISCARD = "STOP99_DISCARD"
     DOUBLE_PLAY_PENDING = "DOUBLE_PLAY_PENDING"
     # NUEVOS (no están en el protocolo todavía; agregarlos al documento)
@@ -69,3 +70,6 @@ def turn_skipped(pid: str) -> DomainEvent:
 
 def direction_changed(direction: int) -> DomainEvent:
     return DomainEvent(EventName.DIRECTION_CHANGED, {"direction": direction})
+
+def solo_caught(victim: str, by: str) -> DomainEvent:
+    return DomainEvent(EventName.SOLO_CAUGHT, {"playerId": victim, "caughtBy": by})
