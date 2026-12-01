@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
-from prometheus_client import make_asgi_app
+from fastapi import FastAPI, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from .infrastructure.adapters.http.games_router import router as games_router
 from .infrastructure.adapters.websocket.game_socket import router as ws_router
@@ -21,9 +21,13 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="muCARD Game Engine", lifespan=lifespan)
 app.include_router(games_router)
 app.include_router(ws_router)
-app.mount("/metrics", make_asgi_app())      # métricas de negocio se agregan después
 
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/metrics")
+async def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
